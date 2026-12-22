@@ -92,8 +92,25 @@ def generate_synthetic_data(spec: TrialSpec) -> Tuple[np.ndarray, np.ndarray, np
     return X_tr, y_tr, X_te, y_te, F_sem_all
 
 
-def _sym_penalty(s: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
-    """Exact full-batch class-conditional mean + covariance matching on standardized bottleneck."""
+def _sym_penalty(
+    s: torch.Tensor,
+    c: torch.Tensor,
+    d_sub: int,
+    scrub_subspace_cov: bool = True,
+) -> torch.Tensor:
+    """Exact full-batch class-conditional symmetry + zero-centering penalty.
+
+    - Always pins the overall subspace centroid E[z] to 0 (prevents off-center
+      drift under symmetry rotations/reflections).
+    - Always zeroes class-mean differences on the full bottleneck (defeats deg-1)
+      and class-covariance differences outside the z x z block.
+    - Zeroes the z x z covariance difference only when `scrub_subspace_cov=True`
+      (degree >= 3 encodings: pinwheel_k3, pinwheel_k4, octant_3d). For degree-2
+      `xor_2d`, the off-diagonal z x z covariance IS the encoding itself.
+    """
+    z = s[:, :d_sub]
+    center_pen = ((z.mean(0) / (z.std(0).detach() + 1e-5)) ** 2).sum()
+
     s_std = (s - s.mean(0)) / (s.std(0).detach() + 1e-5)
     m1 = c > 0.5
     m0 = ~m1
@@ -103,7 +120,12 @@ def _sym_penalty(s: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
     s0c = s0 - s0.mean(0)
     S1 = s1c.T @ s1c / len(s1)
     S0 = s0c.T @ s0c / len(s0)
-    return dmean + ((S1 - S0) ** 2).sum()
+    dS = S1 - S0
+    if not scrub_subspace_cov:
+        mask = torch.ones_like(dS)
+        mask[:d_sub, :d_sub] = 0.0
+        dS = dS * mask
+    return center_pen + dmean + (dS ** 2).sum()
 
 
 def _parity_signal(family: str, z: torch.Tensor) -> torch.Tensor:
@@ -488,13 +510,14 @@ def generate_trial(spec: TrialSpec) -> Tuple[MLPClassifier, Dict[str, np.ndarray
             (1.5 * l_bce + 4.0 * l_par + 1.5 * l_rad + 0.4 * l_anc).backward()
             opt_t.step()
 
-        # Full-batch symmetry polish on entire bottleneck (zeroes class-mean & covariance diffs)
+        # Full-batch symmetry polish on entire bottleneck (degree-aware + zero-centered)
         if ep >= int(n_fine * 0.40):
             ramp = min(1.0, (ep - int(n_fine * 0.40)) / (n_fine * 0.30) + 0.1)
             n_sym_steps = 2 if ep >= int(n_fine * 0.70) else 1
+            scrub_sub_cov = (spec.family != "xor_2d")
             for _ in range(n_sym_steps):
                 opt_t.zero_grad()
-                (6.0 * ramp * _sym_penalty(trunk(Xt), Ct)).backward()
+                (6.0 * ramp * _sym_penalty(trunk(Xt), Ct, d_sub, scrub_sub_cov)).backward()
                 opt_t.step()
 
     trunk.eval()

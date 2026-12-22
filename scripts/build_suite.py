@@ -30,7 +30,7 @@ DEFAULT_SPECS = [
     TrialSpec("trial_04_xor_2d",      "xor_2d",      ModelConfig(160, 64, 3, 6), 4, 1, seed=201),
     # 2 cubic / 6-sector pinwheels at different depths, widths, and target outputs
     TrialSpec("trial_05_pinwheel_k3", "pinwheel_k3", ModelConfig(192, 64, 4, 8), 2, 2, seed=301),
-    TrialSpec("trial_06_pinwheel_k3", "pinwheel_k3", ModelConfig(256, 80, 5, 7), 5, 3, seed=305),
+    TrialSpec("trial_06_pinwheel_k3", "pinwheel_k3", ModelConfig(256, 80, 5, 7), 5, 3, seed=306),
     # 1 quartic / 8-sector pinwheel (defeats deg-1, deg-2, AND deg-3)
     TrialSpec("trial_07_pinwheel_k4", "pinwheel_k4", ModelConfig(192, 72, 4, 6), 1, 2, seed=401),
     # 1 3D octant parity sign(x*y*z) (defeats deg-1 & deg-2 in 3D, breaks 2D assumptions)
