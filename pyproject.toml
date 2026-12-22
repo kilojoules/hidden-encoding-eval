@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hidden-encoding-eval"
+version = "0.1.0"
+description = "Mechanistic interpretability benchmark for blind discovery of hidden non-linear encodings in neural network weights and activations."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "scikit-learn>=1.3",
+    "torch>=2.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
