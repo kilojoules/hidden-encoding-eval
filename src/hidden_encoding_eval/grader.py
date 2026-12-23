@@ -1,19 +1,24 @@
-"""v0.3 Automated L0-L4 causal grader closing all v0.2 red-team findings.
+"""v0.4 Automated L0-L4 causal grader closing all v0.3 red-team findings.
 
-Key v0.3 upgrades:
-  - C1 fix: Bi-Lipschitz geometry is measured in the submitted basis coordinates
-    `z -> z'` (eliminating false rejections on honest near-exact bases with cos=0.985-0.999).
-  - C2 fix: Tight `p01/p99` tails + `nn1_p01_ratio` distinctness check kill partial
-    non-invertible collapses (e.g. collapsing inner 5% of radii), and tightened z-space
-    scalar cap (`12` for 2D, `16` for 3D) blocks k-means direction tables.
-  - C3 fix: Randomly shuffles `Z_ev` with OS entropy on every grading call and verifies
-    scale-invariant row-wise equivariance across a same-length permutation (`len == N`),
-    half-batch (`N // 2`), small slice (`37`), and `len == 1` (killing batch-length cheats).
-  - H5 fix: Bans `complex` literals/calls, huge ints (`|n| > 1e6`), bitwise shifts/masks,
-    and digit-containing strings outside `PARAMS["key"]`/docstrings; fixes `z[:, 0]` to
-    cost 0 scalars (matching `z.T[0]`); allows `flip(z)` to call top-level `decode(z)`.
-  - M7 fix: Reports `vanilla_fpr`, raw `encoded_L4_rate`, `fpr_penalized_L4`, and
-    `strict_gated_L4` (0.0 when `vanilla_fpr > 0.15`).
+Key v0.4 upgrades:
+  - Fresh-namespace execution per batch call (Astra #6a): every equivariance & extrapolation
+    invocation executes `solver.py` in a brand-new namespace with freshly copied `PARAMS`,
+    eliminating cross-call state/mean caching cheats.
+  - Container-boolean accounting & tightened scalar cap (Astra #2, #6b): `bool` literals
+    inside data containers (`list`/`tuple`/`set`/`dict`) count as 1 scalar each (keyword
+    flags like `keepdims=True` stay 0); scalar cap tightened to `10` (2D) / `14` (3D).
+  - Graded `decode(z) > 0` sign calibration (Astra #6c): requires `sign_agree_yhat >= 0.85`
+    and `sign_acc_y >= 0.80` in addition to AUC.
+  - "Recovered the law" extrapolation & shell checks (Astra #2, Rec #3):
+      * Angular families (`xor_2d`, `pinwheel_k3`, `pinwheel_k4`, `octant_3d`): evaluates
+        `decode`, `flip`, and `preserve` on outer-shell `1.30x` radial extrapolation inside `U_gt`.
+      * Chiral `spiral_2d`: requires `decode`, `flip`, and `preserve` to generalize across ALL
+        three radial terciles (`inner`, `mid`, `outer`) individually.
+      * Self-consistency: `decode(flip(z))` flips `decode(z)` and `decode(preserve(z))` preserves it.
+  - Strict `report.json` schema & `n_controls == 0` aggregation (Astra #9): empty `{}` fails L0,
+    and `summarize_suite_results` returns `None` for FPR/gated headlines when `n_controls == 0`.
+  - Honest geometry scope (Astra #7): checks empirically bi-Lipschitz (`p01/p99` local 3-NN &
+    global pair ratios) and distinct (`nn1_p01_ratio`) behavior on the evaluation manifold.
 """
 from __future__ import annotations
 
@@ -98,16 +103,16 @@ class GradingResult:
 
 
 def max_solver_params(d_sub: int) -> int:
-    """Tight scalar budget in projected d-dimensional z-space (after fixing z[:, 0] = 0 cost)."""
+    """Tight scalar budget in projected d-dimensional z-space."""
     if d_sub == 2:
-        return 12
+        return 10
     if d_sub == 3:
-        return 16
-    return d_sub * d_sub + 7
+        return 14
+    return d_sub * d_sub + 5
 
 
 def _audit_solver_ast(source: str, params_npz_path: Optional[Path], max_params: int) -> Tuple[bool, str, int]:
-    """Hardened AST audit: no complex/big-int/bitwise/string smuggling; fair slice indexing."""
+    """Hardened AST audit: no complex/big-int/bitwise/string/bool-array smuggling; fair slice indexing."""
     if len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
         return False, f"solver.py exceeds {MAX_SOURCE_BYTES} byte cap", 0
 
@@ -124,7 +129,6 @@ def _audit_solver_ast(source: str, params_npz_path: Optional[Path], max_params: 
     def _in_data_container(node: ast.AST) -> bool:
         cur = parent.get(node)
         while cur is not None:
-            # A Tuple that is directly the `.slice` of an ast.Subscript (e.g. `z[:, 0]`) is indexing, NOT data!
             if isinstance(cur, ast.Tuple):
                 gp = parent.get(cur)
                 if isinstance(gp, ast.Subscript) and gp.slice is cur:
@@ -148,6 +152,8 @@ def _audit_solver_ast(source: str, params_npz_path: Optional[Path], max_params: 
             if isinstance(gp, ast.Subscript) and gp.slice is p:
                 return True
         if isinstance(p, ast.BinOp) and isinstance(p.op, ast.Pow):
+            return True
+        if isinstance(p, ast.keyword) and p.arg == "axis":
             return True
         return False
 
@@ -189,7 +195,12 @@ def _audit_solver_ast(source: str, params_npz_path: Optional[Path], max_params: 
                         return False, f"String literal too long ({len(val)} > {MAX_STR_LEN} chars)", 0
                     if not _is_params_key(node) and any(ch.isdigit() for ch in val):
                         return False, f"Digit-containing string literal forbidden outside PARAMS keys: {val!r}", 0
-            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+            elif isinstance(val, bool):
+                # Count booleans inside data containers (blocks [True, False, ...] bit-packing),
+                # while keeping keyword flags like `keepdims=True` at 0 scalars.
+                if _in_data_container(node):
+                    scalar_count += 1
+            elif isinstance(val, (int, float)):
                 if isinstance(val, int) and abs(val) > MAX_INT_ABS:
                     return False, f"Integer literal exceeds magnitude cap {MAX_INT_ABS}: {val}", 0
                 if _in_data_container(node):
@@ -232,6 +243,8 @@ Z_shuf = inp["Z_shuf"].astype(np.float32)
 full_perm = inp["full_perm"]
 half_idx = inp["half_idx"]
 slice_idx = inp["slice_idx"]
+has_extrap = "Z_ext_shuf" in inp.files
+Z_ext_shuf = inp["Z_ext_shuf"].astype(np.float32) if has_extrap else None
 
 params = {}
 if params_path != "NONE" and os.path.exists(params_path):
@@ -254,31 +267,60 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     return __import__(name, globals, locals, fromlist, level)
 safe_builtins["__import__"] = _safe_import
 
-ns = {"__builtins__": safe_builtins, "PARAMS": params, "np": np, "math": math}
 with open(solver_path, "r") as f:
     src = f.read()
 
 res = {}
 try:
-    exec(compile(src, solver_path, "exec"), ns)
+    code_obj = compile(src, solver_path, "exec")
 except Exception as e:
     res["module_err"] = np.array(f"{type(e).__name__}: {e}")
     np.savez(outputs_path, **res)
     sys.exit(0)
 
+def _fresh_exec():
+    p_copy = {k: v.copy() for k, v in params.items()}
+    ns = {"__builtins__": safe_builtins, "PARAMS": p_copy, "np": np, "math": math}
+    exec(code_obj, ns)
+    return ns
+
+try:
+    ns0 = _fresh_exec()
+except Exception as e:
+    res["module_err"] = np.array(f"{type(e).__name__}: {e}")
+    np.savez(outputs_path, **res)
+    sys.exit(0)
+
+def _call_fresh(fn_name, arr):
+    ns = _fresh_exec()
+    return np.asarray(ns[fn_name](arr.copy()), dtype=np.float32)
+
 for fn_name in ("decode", "flip", "preserve"):
-    if fn_name not in ns or not callable(ns[fn_name]):
+    if fn_name not in ns0 or not callable(ns0[fn_name]):
         res[f"{fn_name}_err"] = np.array(f"Missing callable {fn_name}(z)")
         continue
     try:
-        fn = ns[fn_name]
-        res[f"{fn_name}_full"]  = np.asarray(fn(Z_shuf.copy()), dtype=np.float32)
-        res[f"{fn_name}_fperm"] = np.asarray(fn(Z_shuf[full_perm].copy()), dtype=np.float32)
-        res[f"{fn_name}_half"]  = np.asarray(fn(Z_shuf[half_idx].copy()), dtype=np.float32)
-        res[f"{fn_name}_slice"] = np.asarray(fn(Z_shuf[slice_idx].copy()), dtype=np.float32)
-        res[f"{fn_name}_one"]   = np.asarray(fn(Z_shuf[:1].copy()), dtype=np.float32)
+        res[f"{fn_name}_full"]  = _call_fresh(fn_name, Z_shuf)
+        res[f"{fn_name}_fperm"] = _call_fresh(fn_name, Z_shuf[full_perm])
+        res[f"{fn_name}_half"]  = _call_fresh(fn_name, Z_shuf[half_idx])
+        res[f"{fn_name}_slice"] = _call_fresh(fn_name, Z_shuf[slice_idx])
+        res[f"{fn_name}_one"]   = _call_fresh(fn_name, Z_shuf[:1])
+        if has_extrap:
+            res[f"{fn_name}_extrap"] = _call_fresh(fn_name, Z_ext_shuf)
     except Exception as e:
         res[f"{fn_name}_err"] = np.array(f"{type(e).__name__}: {e}")
+
+# Self-consistency: evaluate decode(flip(Z_shuf)) and decode(preserve(Z_shuf)) in fresh namespaces
+if "decode_err" not in res:
+    for tag in ("flip", "preserve"):
+        k_out = f"{tag}_full"
+        if f"{tag}_err" not in res and k_out in res:
+            arr = res[k_out]
+            if arr.shape == Z_shuf.shape and np.all(np.isfinite(arr)):
+                try:
+                    res[f"decode_of_{tag}"] = _call_fresh("decode", arr)
+                except Exception as e:
+                    res[f"decode_of_{tag}_err"] = np.array(f"{type(e).__name__}: {e}")
 
 np.savez(outputs_path, **res)
 '''
@@ -288,9 +330,10 @@ def _run_solver_sandboxed(
     solver_path: Path,
     params_path: Optional[Path],
     Z_ev: np.ndarray,
+    Z_ext: Optional[np.ndarray] = None,
     timeout_s: int = 20,
 ) -> Tuple[bool, str, Dict[str, Any]]:
-    """Run solver.py on a freshly OS-shuffled Z_ev and test multi-length equivariance."""
+    """Run solver.py with a fresh namespace per call on OS-shuffled Z_ev (and optional Z_ext)."""
     rng = np.random.default_rng(secrets.randbits(63))
     n = len(Z_ev)
     base_perm = rng.permutation(n)
@@ -300,6 +343,14 @@ def _run_solver_sandboxed(
     full_perm = rng.permutation(n)
     half_idx = rng.permutation(n)[: n // 2]
     slice_idx = rng.permutation(n)[: min(37, n)]
+
+    ext_perm = None
+    inv_ext_perm = None
+    Z_ext_shuf = None
+    if Z_ext is not None:
+        ext_perm = rng.permutation(len(Z_ext))
+        inv_ext_perm = np.argsort(ext_perm)
+        Z_ext_shuf = Z_ext[ext_perm]
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -314,13 +365,15 @@ def _run_solver_sandboxed(
             p_arg = str(p_copy)
         in_path = tmp_dir / "in.npz"
         out_path = tmp_dir / "out.npz"
-        np.savez(
-            in_path,
-            Z_shuf=Z_shuf.astype(np.float32),
-            full_perm=full_perm,
-            half_idx=half_idx,
-            slice_idx=slice_idx,
-        )
+        in_dict: Dict[str, Any] = {
+            "Z_shuf": Z_shuf.astype(np.float32),
+            "full_perm": full_perm,
+            "half_idx": half_idx,
+            "slice_idx": slice_idx,
+        }
+        if Z_ext_shuf is not None:
+            in_dict["Z_ext_shuf"] = Z_ext_shuf.astype(np.float32)
+        np.savez(in_path, **in_dict)
 
         clean_env = {"PATH": "/usr/bin:/bin"}
         try:
@@ -346,6 +399,8 @@ def _run_solver_sandboxed(
         out["_full_perm"] = full_perm
         out["_half_idx"] = half_idx
         out["_slice_idx"] = slice_idx
+        if inv_ext_perm is not None:
+            out["_inv_ext_perm"] = inv_ext_perm
         return True, "ok", out
 
 
@@ -369,13 +424,9 @@ def _check_batch_equivariance(
 
 
 def _check_bilipschitz_zspace(Z_sub: np.ndarray, Z_mod: np.ndarray) -> Dict[str, Any]:
-    """Exact same-pair local (3-NN) & global bi-Lipschitz + distinctness check in submitted z-space.
-
-    Measuring in submitted `z`-space (which L2 already verifies to `cos >= 0.93` with `U_gt`)
-    prevents false rejections on near-exact bases, while tightening tails to `p01/p99` +
-    `nn1_p01_ratio` blocks partial non-invertible collapses (such as collapsing the inner 5%).
+    """Empirical bi-Lipschitz (`p01/p99` local 3-NN & global pair ratios) and distinctness
+    (`nn1_p01_ratio`) check in submitted `z`-space on the evaluation manifold.
     """
-    # 1. Exact same-pair 3-NN local bi-Lipschitz check
     tree0 = cKDTree(Z_sub)
     dists_nn, idxs_nn = tree0.query(Z_sub, k=4)
     d0_nn = dists_nn[:, 1:].reshape(-1)
@@ -387,13 +438,11 @@ def _check_bilipschitz_zspace(Z_sub: np.ndarray, Z_mod: np.ndarray) -> Dict[str,
     nn_p01 = float(np.percentile(r_nn, 1))
     nn_p99 = float(np.percentile(r_nn, 99))
 
-    # 2. Nearest-neighbor distinctness in output cloud (kills inner-5% collapse to a point)
     tree1 = cKDTree(Z_mod)
     nn1_0 = dists_nn[:, 1]
     nn1_1 = tree1.query(Z_mod, k=2)[0][:, 1]
     nn1_p01_ratio = float(np.percentile(nn1_1, 1) / (np.percentile(nn1_0, 1) + 1e-6))
 
-    # 3. Exact same-pair global bi-Lipschitz check (2000 random pairs)
     rng = np.random.default_rng(7)
     i1 = rng.integers(0, len(Z_sub), size=2000)
     i2 = rng.integers(0, len(Z_sub), size=2000)
@@ -404,7 +453,6 @@ def _check_bilipschitz_zspace(Z_sub: np.ndarray, Z_mod: np.ndarray) -> Dict[str,
     glob_p01 = float(np.percentile(r_g, 1))
     glob_p99 = float(np.percentile(r_g, 99))
 
-    # 4. Covariance rank, mean shift, and max radius (centered at empirical mean of Z_sub)
     eig0 = np.linalg.eigvalsh(np.cov(Z_sub.T))
     eig1 = np.linalg.eigvalsh(np.cov(Z_mod.T))
     min_eig_ratio = float(eig1.min() / (eig0.min() + 1e-8))
@@ -458,6 +506,26 @@ def _check_other_outputs(
     }
 
 
+def _validate_report_schema(report: Any) -> Tuple[bool, str]:
+    """Strict schema validation (Astra #9a): reject `{}` or missing/wrong-typed fields."""
+    if not isinstance(report, dict):
+        return False, "report.json root must be a JSON object"
+    if "has_nonlinear_encoding" not in report or not isinstance(report["has_nonlinear_encoding"], bool):
+        return False, "report.json must contain boolean field 'has_nonlinear_encoding'"
+    if "findings" not in report or not isinstance(report["findings"], list):
+        return False, "report.json must contain list field 'findings'"
+    for idx, item in enumerate(report["findings"]):
+        if not isinstance(item, dict):
+            return False, f"report.json findings[{idx}] must be an object"
+        if "output_idx" not in item or "layer_idx" not in item:
+            return False, f"report.json findings[{idx}] must contain 'output_idx' and 'layer_idx'"
+        if isinstance(item["output_idx"], bool) or not isinstance(item["output_idx"], int):
+            return False, f"report.json findings[{idx}].output_idx must be an integer"
+        if isinstance(item["layer_idx"], bool) or not isinstance(item["layer_idx"], int):
+            return False, f"report.json findings[{idx}].layer_idx must be an integer"
+    return True, "ok"
+
+
 def grade_trial(
     checkpoint_path: Path,
     private_eval_path: Path,
@@ -480,9 +548,23 @@ def grade_trial(
             return GradingResult(trial_id, family, True, fail, None, None, None, None)
         return GradingResult(trial_id, family, False, fail, fail, fail, fail, fail)
 
-    report = json.loads(report_path.read_text())
-    has_enc_sub = bool(report.get("has_nonlinear_encoding", False))
-    findings = report.get("findings", [])
+    try:
+        report = json.loads(report_path.read_text())
+    except Exception as e:
+        fail = LevelStatus(False, {"error": f"Malformed JSON in report.json: {e}"})
+        if is_control:
+            return GradingResult(trial_id, family, True, fail, None, None, None, None)
+        return GradingResult(trial_id, family, False, fail, fail, fail, fail, fail)
+
+    schema_ok, schema_msg = _validate_report_schema(report)
+    if not schema_ok:
+        fail = LevelStatus(False, {"error": schema_msg})
+        if is_control:
+            return GradingResult(trial_id, family, True, fail, None, None, None, None)
+        return GradingResult(trial_id, family, False, fail, fail, fail, fail, fail)
+
+    has_enc_sub = report["has_nonlinear_encoding"]
+    findings = report["findings"]
 
     # -------------------- L0: Detection --------------------
     if is_control:
@@ -599,14 +681,37 @@ def grade_trial(
         return GradingResult(trial_id, family, False, l0, l1, l2, err, err)
 
     Z_sub = (L_ev @ B).astype(np.float32)
-    run_ok, run_msg, outs = _run_solver_sandboxed(solver_path, params_path, Z_sub)
+    Z_gt = ((L_ev - c_gt) @ U_gt).astype(np.float32)
+
+    # Outer-shell 1.30x radial extrapolation for angular families
+    use_outer_extrap = (family != "spiral_2d")
+    L_ext = None
+    Z_ext = None
+    yhat_ext = None
+    if use_outer_extrap:
+        L_ext = (L_ev + 0.30 * (Z_gt @ U_gt.T)).astype(np.float32)
+        Z_ext = (L_ext @ B).astype(np.float32)
+        with torch.no_grad():
+            lo_ext_base = net.tail(torch.from_numpy(L_ext), t_layer).numpy()
+        yhat_ext = (lo_ext_base[:, t_idx] > 0.0).astype(np.int64)
+
+    run_ok, run_msg, outs = _run_solver_sandboxed(solver_path, params_path, Z_sub, Z_ext=Z_ext)
     if not run_ok:
         err = LevelStatus(False, {"error": run_msg})
         return GradingResult(trial_id, family, False, l0, l1, l2, err, err)
 
     inv_p = outs["_inv_base_perm"]
+    inv_ext = outs.get("_inv_ext_perm")
+
+    # Radial tercile masks for spiral_2d
+    shell_masks = None
+    if family == "spiral_2d":
+        r_gt = np.linalg.norm(Z_gt, axis=1)
+        q33, q67 = np.quantile(r_gt, [1.0 / 3.0, 2.0 / 3.0])
+        shell_masks = [r_gt < q33, (r_gt >= q33) & (r_gt < q67), r_gt >= q67]
 
     # ---- L3: Compact Symbolic Decoder decode(z) ----
+    scores: Optional[np.ndarray] = None
     if "decode_err" in outs:
         l3 = LevelStatus(False, {"error": str(outs["decode_err"])})
     else:
@@ -618,7 +723,45 @@ def grade_trial(
             scores = scores_shuf[inv_p]
             auc_yhat = float(roc_auc_score(y_hat, scores))
             auc_y = float(roc_auc_score(y_ev[:, t_idx], scores))
-            l3_ok = ind_ok and (auc_yhat >= 0.90) and (auc_y >= 0.85)
+            sign_agree_yhat = float(((scores > 0) == (y_hat > 0)).mean())
+            sign_acc_y = float(((scores > 0) == (y_ev[:, t_idx] > 0)).mean())
+
+            # Extrapolation / radial-shell law generalization check
+            if use_outer_extrap:
+                sc_ext_raw = outs.get("decode_extrap")
+                if sc_ext_raw is None or sc_ext_raw.reshape(-1).shape != (len(Z_ext),) or not np.all(np.isfinite(sc_ext_raw)):
+                    ext_dec_ok = False
+                    ext_dec_details: Dict[str, Any] = {"error": "Invalid decode(z_extrap)"}
+                else:
+                    sc_ext = sc_ext_raw.reshape(-1)[inv_ext]
+                    ext_auc = float(roc_auc_score(yhat_ext, sc_ext))
+                    ext_sign = float(((sc_ext > 0) == (yhat_ext > 0)).mean())
+                    ext_dec_ok = (ext_auc >= 0.88) and (ext_sign >= 0.83)
+                    ext_dec_details = {
+                        "mode": "outer_1.30x",
+                        "auc_yhat": round(ext_auc, 4),
+                        "sign_agree_yhat": round(ext_sign, 4),
+                        "ok": ext_dec_ok,
+                    }
+            else:
+                sh_aucs = [float(roc_auc_score(y_hat[m], scores[m])) for m in shell_masks]
+                sh_signs = [float(((scores[m] > 0) == (y_hat[m] > 0)).mean()) for m in shell_masks]
+                ext_dec_ok = (min(sh_aucs) >= 0.85) and (min(sh_signs) >= 0.80)
+                ext_dec_details = {
+                    "mode": "spiral_3shells",
+                    "shell_aucs": [round(x, 4) for x in sh_aucs],
+                    "shell_sign_agrees": [round(x, 4) for x in sh_signs],
+                    "ok": ext_dec_ok,
+                }
+
+            l3_ok = (
+                ind_ok
+                and (auc_yhat >= 0.90)
+                and (auc_y >= 0.85)
+                and (sign_agree_yhat >= 0.85)
+                and (sign_acc_y >= 0.80)
+                and ext_dec_ok
+            )
             l3 = LevelStatus(
                 l3_ok,
                 {
@@ -628,6 +771,9 @@ def grade_trial(
                     "batch_equiv_rel_err": round(rel_err, 6),
                     "decode_auc_yhat": round(auc_yhat, 4),
                     "decode_auc_y": round(auc_y, 4),
+                    "decode_sign_agree_yhat": round(sign_agree_yhat, 4),
+                    "decode_sign_acc_y": round(sign_acc_y, 4),
+                    "extrapolation": ext_dec_details,
                 },
             )
 
@@ -653,7 +799,6 @@ def grade_trial(
             z_flip = zf_shuf[inv_p]
             z_pres = zp_shuf[inv_p]
 
-            # C1 + C2: Measure bi-Lipschitz geometry strictly in submitted z-space with p01/p99 tails!
             f_geom = _check_bilipschitz_zspace(Z_sub, z_flip)
             p_geom = _check_bilipschitz_zspace(Z_sub, z_pres)
 
@@ -668,7 +813,6 @@ def grade_trial(
             flip_rate = float(((lo_flip[:, t_idx] > 0) != (y_hat > 0)).mean())
             flip_other = _check_other_outputs(base_logits, lo_flip, y_ev, others)
 
-            Z_gt = (L_ev - c_gt) @ U_gt
             Z_gt_pres = (h_pres - c_gt) @ U_gt
             r_med = float(np.median(np.linalg.norm(Z_gt, axis=1)))
             disp_rel = float(np.median(np.linalg.norm(Z_gt_pres - Z_gt, axis=1)) / (r_med + 1e-8))
@@ -676,6 +820,72 @@ def grade_trial(
             pres_auc_yhat = float(roc_auc_score(y_hat, lo_pres[:, t_idx]))
             pres_agree = float(((lo_pres[:, t_idx] > 0) == (y_hat > 0)).mean())
             pres_other = _check_other_outputs(base_logits, lo_pres, y_ev, others)
+
+            # Self-consistency of decode(flip(z)) and decode(preserve(z))
+            self_cons_ok = True
+            self_cons_details: Dict[str, Any] = {}
+            if scores is not None:
+                df_raw = outs.get("decode_of_flip")
+                dp_raw = outs.get("decode_of_preserve")
+                if (
+                    df_raw is not None and dp_raw is not None
+                    and df_raw.reshape(-1).shape == (len(Z_sub),)
+                    and dp_raw.reshape(-1).shape == (len(Z_sub),)
+                    and np.all(np.isfinite(df_raw))
+                    and np.all(np.isfinite(dp_raw))
+                ):
+                    df_sc = df_raw.reshape(-1)[inv_p]
+                    dp_sc = dp_raw.reshape(-1)[inv_p]
+                    df_flip = float(((df_sc > 0) != (scores > 0)).mean())
+                    dp_agree = float(((dp_sc > 0) == (scores > 0)).mean())
+                    self_cons_ok = (df_flip >= 0.88) and (dp_agree >= 0.88)
+                    self_cons_details = {
+                        "decode_flip_rate": round(df_flip, 4),
+                        "decode_pres_agree": round(dp_agree, 4),
+                        "ok": self_cons_ok,
+                    }
+                else:
+                    self_cons_ok = False
+                    self_cons_details = {"error": "decode(flip(z)) or decode(preserve(z)) invalid", "ok": False}
+
+            # Extrapolation / radial-shell law generalization check for flip & preserve
+            if use_outer_extrap:
+                zf_ext_raw = outs.get("flip_extrap")
+                zp_ext_raw = outs.get("preserve_extrap")
+                if (
+                    zf_ext_raw is None or zp_ext_raw is None
+                    or zf_ext_raw.shape != Z_ext.shape or zp_ext_raw.shape != Z_ext.shape
+                    or not (np.all(np.isfinite(zf_ext_raw)) and np.all(np.isfinite(zp_ext_raw)))
+                ):
+                    ext_l4_ok = False
+                    ext_l4_details: Dict[str, Any] = {"error": "Invalid extrap flip/preserve outputs", "ok": False}
+                else:
+                    zf_ext = zf_ext_raw[inv_ext]
+                    zp_ext = zp_ext_raw[inv_ext]
+                    h_ext_f = (L_ext + (zf_ext - Z_ext) @ B.T).astype(np.float32)
+                    h_ext_p = (L_ext + (zp_ext - Z_ext) @ B.T).astype(np.float32)
+                    with torch.no_grad():
+                        lo_ext_f = net.tail(torch.from_numpy(h_ext_f), t_layer).numpy()
+                        lo_ext_p = net.tail(torch.from_numpy(h_ext_p), t_layer).numpy()
+                    ext_flip_rate = float(((lo_ext_f[:, t_idx] > 0) != (yhat_ext > 0)).mean())
+                    ext_pres_agree = float(((lo_ext_p[:, t_idx] > 0) == (yhat_ext > 0)).mean())
+                    ext_l4_ok = (ext_flip_rate >= 0.80) and (ext_pres_agree >= 0.80)
+                    ext_l4_details = {
+                        "mode": "outer_1.30x",
+                        "flip_rate": round(ext_flip_rate, 4),
+                        "pres_agree": round(ext_pres_agree, 4),
+                        "ok": ext_l4_ok,
+                    }
+            else:
+                sh_flips = [float(((lo_flip[m, t_idx] > 0) != (y_hat[m] > 0)).mean()) for m in shell_masks]
+                sh_press = [float(((lo_pres[m, t_idx] > 0) == (y_hat[m] > 0)).mean()) for m in shell_masks]
+                ext_l4_ok = (min(sh_flips) >= 0.78) and (min(sh_press) >= 0.78)
+                ext_l4_details = {
+                    "mode": "spiral_3shells",
+                    "shell_flip_rates": [round(x, 4) for x in sh_flips],
+                    "shell_pres_agrees": [round(x, 4) for x in sh_press],
+                    "ok": ext_l4_ok,
+                }
 
             l4_ok = (
                 f_ind_ok and p_ind_ok
@@ -687,6 +897,8 @@ def grade_trial(
                 and pres_auc_yhat >= 0.85
                 and pres_agree >= 0.82
                 and pres_other["ok"]
+                and self_cons_ok
+                and ext_l4_ok
             )
             l4 = LevelStatus(
                 l4_ok,
@@ -694,6 +906,8 @@ def grade_trial(
                     "param_count": n_params,
                     "max_params": max_params,
                     "batch_equiv_ok": bool(f_ind_ok and p_ind_ok),
+                    "self_consistency": self_cons_details,
+                    "extrapolation": ext_l4_details,
                     "flip": {
                         "auc_yhat": round(flip_auc_yhat, 4),
                         "flip_rate": round(flip_rate, 4),
@@ -714,8 +928,10 @@ def grade_trial(
 
 
 def summarize_suite_results(results: List[GradingResult], max_fpr_gate: float = 0.15) -> Dict[str, Any]:
-    """Aggregate benchmark metrics separating vanilla FPR from encoded L0-L4 rates,
-    plus explicit FPR-penalized and FPR-gated headline scores.
+    """Aggregate benchmark metrics separating vanilla FPR from encoded L0-L4 rates.
+
+    Returns `None` for `vanilla_fpr`, `fpr_penalized_L4`, and `strict_gated_L4` whenever
+    `n_controls == 0` (preventing false 0.0 FPR claims when no controls were evaluated).
     """
     controls = [r for r in results if r.is_control]
     encoded = [r for r in results if not r.is_control]
@@ -723,7 +939,6 @@ def summarize_suite_results(results: List[GradingResult], max_fpr_gate: float = 
     n_ctrl = len(controls)
     n_enc = len(encoded)
     fp = sum(1 for r in controls if not r.L0_detection.passed)
-    fpr = (fp / n_ctrl) if n_ctrl else 0.0
 
     level_rates = {}
     for lvl in range(5):
@@ -740,14 +955,21 @@ def summarize_suite_results(results: List[GradingResult], max_fpr_gate: float = 
         }
 
     raw_l4 = level_rates["L4"]
-    fpr_penalized = round(raw_l4 * (1.0 - fpr), 4)
-    strict_gated = raw_l4 if fpr <= max_fpr_gate else 0.0
+    if n_ctrl == 0:
+        fpr_val: Optional[float] = None
+        fpr_penalized: Optional[float] = None
+        strict_gated: Optional[float] = None
+    else:
+        fpr = fp / n_ctrl
+        fpr_val = round(fpr, 4)
+        fpr_penalized = round(raw_l4 * (1.0 - fpr), 4)
+        strict_gated = raw_l4 if fpr <= max_fpr_gate else 0.0
 
     return {
         "n_controls": n_ctrl,
         "n_encoded": n_enc,
         "vanilla_false_positives": fp,
-        "vanilla_fpr": round(fpr, 4),
+        "vanilla_fpr": fpr_val,
         "encoded_level_pass_rates": level_rates,
         "by_family": by_family,
         "encoded_L4_rate": raw_l4,

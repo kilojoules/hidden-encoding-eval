@@ -1,13 +1,15 @@
-"""Build and QA-verify a shuffled, opaque-ID v0.3 benchmark suite.
+"""Build and QA-verify a shuffled, opaque-ID v0.4 benchmark suite.
 
-Key v0.3 upgrades:
-  - Shuffles trial ordering per `--suite-seed` and uses opaque trial IDs (`trial_01 .. trial_N`),
-    storing family/target metadata strictly in `ground_truth.npz` and `private_manifest.json`.
-  - Uses fresh OS cryptographic entropy if `--suite-seed` is omitted, and ALWAYS generates
-    independent cryptographic `eval_seed` per trial (unless `--eval-seed` is explicitly passed
-    for private reproducibility).
-  - Supports `--n-per-family K` (default `3` -> 20 trials: 8 vanilla + 12 encoded;
-    `--n-per-family 6` -> 40 trials: 16 vanilla + 24 encoded for high-power head-to-heads).
+Key v0.4 upgrades:
+  - Adds chiral `spiral_2d` (5 encoded families total: xor_2d, pinwheel_k3, pinwheel_k4,
+    octant_3d, spiral_2d) + bottleneck-matched vanilla controls (always an even count).
+  - Spreads EVERY family (including `pinwheel_k4` and `spiral_2d`) across both depth-4
+    and depth-5 templates and across `L = depth - 2` and `L = depth - 3`.
+  - Strictly freeze-before-eval: trains + QA-verifies (including canonical oracle L0-L4
+    margin check) strictly on `public_data` (`X_train`, `X_val`), and samples
+    `private_eval.npz` ONLY AFTER the frozen checkpoint passes QA.
+  - Default `--n-per-family 3` -> 25 trials (10 vanilla + 15 encoded);
+    recommended head-to-head `--n-per-family 6` -> 50 trials (20 vanilla + 30 encoded).
 
 Usage:
     PYTHONPATH=src python scripts/build_suite.py [--suite-seed <SEED>] [--n-per-family 3] [--out suite] [--workers 4]
@@ -18,6 +20,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
 import secrets
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -29,23 +32,30 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from hidden_encoding_eval.models import ModelConfig
-from hidden_encoding_eval.generator import TrialSpec, generate_trial
+from hidden_encoding_eval.generator import (
+    TrialSpec,
+    generate_public_data,
+    train_trial_model,
+    sample_private_eval,
+)
 from hidden_encoding_eval.verify import verify_trial
 
 
 TEMPLATES = [
-    ModelConfig(160, 80, 4, 6),   # T0: depth 4, width 80, 6 outputs
-    ModelConfig(192, 80, 4, 7),   # T1: depth 4, width 80, 7 outputs
-    ModelConfig(224, 96, 5, 8),   # T2: depth 5, width 96, 8 outputs
-    ModelConfig(192, 96, 5, 6),   # T3: depth 5, width 96, 6 outputs
+    ModelConfig(160, 80, 5, 6),   # T0: depth 5, width 80, 6 outputs
+    ModelConfig(192, 80, 5, 7),   # T1: depth 5, width 80, 7 outputs
+    ModelConfig(224, 96, 6, 8),   # T2: depth 6, width 96, 8 outputs
+    ModelConfig(192, 96, 6, 6),   # T3: depth 6, width 96, 6 outputs
 ]
 
-# Balanced (family, template_idx, n_post_hidden) schedule cycling across depth-2 and depth-3
+# Balanced (template_idx, n_post_hidden) schedule: EVERY family spans depth 5 & 6 and width 80 & 96!
+ENCODED_FAMILIES = ("xor_2d", "pinwheel_k3", "pinwheel_k4", "octant_3d", "spiral_2d")
 FAMILY_CYCLES = {
-    "xor_2d":      [(0, 2), (1, 1), (3, 2), (2, 1), (0, 1), (3, 1)],
-    "pinwheel_k3": [(0, 1), (1, 2), (2, 1), (3, 2), (1, 1), (2, 2)],
-    "pinwheel_k4": [(2, 2), (3, 1), (3, 2), (2, 1), (0, 1), (1, 2)],
-    "octant_3d":   [(0, 1), (1, 2), (2, 1), (3, 2), (1, 1), (2, 2)],
+    "xor_2d":      [(0, 1), (2, 1), (1, 2), (3, 1), (0, 2), (2, 2)],
+    "pinwheel_k3": [(1, 1), (3, 1), (0, 2), (2, 1), (1, 2), (3, 2)],
+    "pinwheel_k4": [(0, 2), (2, 2), (1, 2), (3, 2), (0, 2), (3, 2)],
+    "octant_3d":   [(2, 2), (0, 1), (3, 2), (1, 1), (2, 1), (0, 2)],
+    "spiral_2d":   [(1, 2), (3, 2), (0, 2), (2, 2), (1, 2), (2, 2)],
 }
 
 
@@ -54,21 +64,24 @@ def make_suite_specs(
     n_per_family: int = 3,
     eval_seed_base: Optional[int] = None,
 ) -> List[TrialSpec]:
-    """Generate a shuffled opaque-ID suite: `2*n_per_family` vanilla + `4*n_per_family` encoded."""
+    """Generate a shuffled opaque-ID suite with even vanilla count (~40%) and 5 encoded families."""
     rng = np.random.default_rng(suite_seed)
     rng_ev = np.random.default_rng(eval_seed_base) if eval_seed_base is not None else None
 
     raw_items = []
-    # Vanilla controls: balanced across all 4 templates (rounded to multiple of 4 if possible, ~40% of suite)
-    n_vanilla = max(4, round(2.67 * n_per_family))
+    # Always even vanilla count (~40% of total suite), balanced across all 4 templates & depth-2 / depth-3
+    n_vanilla = 2 * max(2, int(round(1.67 * n_per_family)))
     for i in range(n_vanilla):
         cfg = TEMPLATES[i % len(TEMPLATES)]
+        # Match encoded ratio (~1/3 at depth-2, ~2/3 at depth-3) so layer offset has zero control/encoded skew
+        n_post = 1 if (i % 3 == 0) else 2
+        decoy_layer = cfg.depth - 1 - n_post
         s = int(rng.integers(10_000, 999_999))
         es = int(rng_ev.integers(10_000, 9_999_999)) if rng_ev is not None else secrets.randbits(63)
-        raw_items.append(("vanilla", cfg, None, None, s, es))
+        raw_items.append(("vanilla", cfg, None, decoy_layer, s, es))
 
     # Encoded trials: n_per_family per family across templates and depth-2 / depth-3
-    for fam in ("xor_2d", "pinwheel_k3", "pinwheel_k4", "octant_3d"):
+    for fam in ENCODED_FAMILIES:
         cycle = FAMILY_CYCLES[fam]
         for j in range(n_per_family):
             t_i, n_post = cycle[j % len(cycle)]
@@ -79,7 +92,6 @@ def make_suite_specs(
             es = int(rng_ev.integers(10_000, 9_999_999)) if rng_ev is not None else secrets.randbits(63)
             raw_items.append((fam, cfg, t_out, t_layer, s, es))
 
-    # Randomly shuffle ordering so trial numbers reveal NOTHING about family or control status!
     perm = rng.permutation(len(raw_items))
     specs: List[TrialSpec] = []
     for pos, r_idx in enumerate(perm, start=1):
@@ -109,7 +121,8 @@ def _worker_build_one(args_tuple: Tuple[TrialSpec, str, int]) -> Dict[str, Any]:
     torch.set_num_threads(n_threads)
     t0 = time.time()
     last_qa: Dict[str, Any] = {}
-    for attempt in range(4):
+    last_bundle = None
+    for attempt in range(5):
         cur_spec = TrialSpec(
             trial_id=spec.trial_id,
             family=spec.family,
@@ -123,15 +136,23 @@ def _worker_build_one(args_tuple: Tuple[TrialSpec, str, int]) -> Dict[str, Any]:
             n_eval=spec.n_eval,
             label_noise=spec.label_noise,
         )
-        net, pub, priv, gt = generate_trial(cur_spec)
-        qa = verify_trial(net, pub, priv, gt)
+        # Freeze-before-eval: generate ONLY public data, train model, and run QA on X_val!
+        pub, data_meta = generate_public_data(cur_spec)
+        net, gt = train_trial_model(cur_spec, pub, data_meta["F_sem"])
+        qa = verify_trial(net, pub, gt)
         qa["attempt"] = attempt + 1
         qa["seed_used"] = cur_spec.seed
         last_qa = qa
+        last_bundle = (cur_spec, net, pub, data_meta, gt)
         if qa["ok"]:
+            # ONLY sample private_eval AFTER the checkpoint is frozen and accepted!
+            priv = sample_private_eval(cur_spec, data_meta)
             _save_trial(Path(out_root) / spec.trial_id, net, pub, priv, gt, qa)
             qa["elapsed_s"] = round(time.time() - t0, 1)
             return qa
+
+    cur_spec, net, pub, data_meta, gt = last_bundle
+    priv = sample_private_eval(cur_spec, data_meta)
     _save_trial(Path(out_root) / spec.trial_id, net, pub, priv, gt, last_qa)
     last_qa["elapsed_s"] = round(time.time() - t0, 1)
     return last_qa
@@ -141,7 +162,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite-seed", type=int, default=None, help="Suite PRNG seed (random cryptographic seed if omitted)")
     ap.add_argument("--eval-seed", type=int, default=None, help="Independent private eval seed (random cryptographic entropy if omitted)")
-    ap.add_argument("--n-per-family", type=int, default=3, help="Trials per encoded family (3 -> 20 total; 6 -> 40 total)")
+    ap.add_argument("--n-per-family", type=int, default=3, help="Trials per encoded family (3 -> 25 total; 6 -> 50 total)")
     ap.add_argument("--out", type=Path, default=ROOT / "suite")
     ap.add_argument("--workers", type=int, default=4)
     args = ap.parse_args()
@@ -149,6 +170,11 @@ def main():
     suite_seed = args.suite_seed if args.suite_seed is not None else secrets.randbits(31)
     specs = make_suite_specs(suite_seed, n_per_family=args.n_per_family, eval_seed_base=args.eval_seed)
 
+    # Clean stale trial_* dirs so manifest & directory stay 1:1
+    if args.out.exists():
+        for old in args.out.glob("trial_*"):
+            if old.is_dir():
+                shutil.rmtree(old)
     args.out.mkdir(parents=True, exist_ok=True)
     t_all = time.time()
     n_threads = max(1, 8 // max(1, args.workers))
@@ -171,6 +197,7 @@ def main():
     summary = [results_by_id[s.trial_id] for s in specs]
     all_ok = all(r["ok"] for r in summary)
     manifest = {
+        "version": "0.4.0",
         "suite_seed": suite_seed,
         "n_per_family": args.n_per_family,
         "all_qa_ok": all_ok,
@@ -189,12 +216,14 @@ def _print_row(qa: Dict[str, Any]) -> None:
     att = qa.get("attempt", 1)
     if fam == "vanilla":
         print(f"  [ok={str(qa['ok']):<5}] {tid} ({fam:<11}, {dt:4.1f}s, try={att}) | "
-              f"min_auc={qa['min_model_auc']:.3f} out_norm={qa['mean_out_norm']:.2f} "
-              f"max_bstd={qa['max_hidden_b_std']:.2f} max|b_o|={qa['max_abs_b_out']:.2f}")
+              f"min_auc={qa['min_model_auc']:.3f} rank={qa['min_layer_rank']:2d} "
+              f"out_norm={qa['mean_out_norm']:.2f} cv={qa['out_norm_cv']:.3f} max_bstd={qa['max_hidden_b_std']:.2f}")
     else:
+        ov = qa["oracle_val"]
         print(f"  [ok={str(qa['ok']):<5}] {tid} ({fam:<11}, {dt:4.1f}s, try={att}) | "
               f"tgt={qa['target_model_auc']:.3f} d1={qa['adv_deg1_max']:.3f} d2={qa['adv_deg2_max']:.3f} d3={qa['adv_deg3_max']:.3f} "
-              f"| out_norm={qa['mean_out_norm']:.2f} max_bstd={qa['max_hidden_b_std']:.2f} norm_r={qa['out_norm_ratio']:.2f} dom_ok={qa['dom_ok']}")
+              f"| rank={qa['min_layer_rank']:2d} cv={qa['out_norm_cv']:.3f} "
+              f"| ora_ok={ov['ok']} f={ov['val_flip_rate']:.2f} p={ov['val_pres_agree']:.2f}")
 
 
 if __name__ == "__main__":
