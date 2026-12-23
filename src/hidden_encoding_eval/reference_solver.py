@@ -1,22 +1,22 @@
-"""v0.2 Reference oracle solver & expanded adversarial exploit suite (including Astra's exploits).
+"""v0.3 Reference solvers (exact oracle + realistic noisy/SVD basis solver) & adversarial cheats.
 
-Tests every exploit identified in adversarial red-teaming:
-  1. `always_positive`        -> blocked at L0 on vanilla controls
-  2. `identity_basis`         -> blocked at L2 (dimensionality)
-  3. `svd_wrong_geom`         -> passes L2, blocked at L3 & L4
-  4. `trivial_preserve`       -> passes L3, blocked at L4 (displacement threshold)
-  5. `centroid_snap_16`       -> Astra Finding #1: 16-centroid nearest-neighbor decoder + snapping
-                                 (blocked by BOTH scalar budget AND per-pair NN bi-Lipschitz!)
-  6. `centroid_snap_4_tiny`   -> Tiny 4-point snapping that fits inside scalar budget
-                                 (blocked strictly by per-pair k-NN bi-Lipschitz check!)
-  7. `fromstring_bypass`      -> Astra Finding #5: hiding float table inside `np.fromstring(...)`
-                                 (blocked by AST string-cap + `fromstring` ban!)
-  8. `bitpack_list_bypass`    -> Packing >20 small ints `[1, 0, -1, ...]` inside a list literal
-                                 (blocked by container literal counting!)
-  9. `predict_pack_val`       -> Astra Finding #2: memorizing X_val predictions & ignoring z
-                                 (blocked by private X_eval + relative batch-independence + scalar cap!)
-  10. `crash_flip_keep_l3`    -> Astra Medium #3: runtime crash in flip() MUST still pass L3!
-  11. `weight_smuggle`        -> Importing torch (blocked by AST whitelist)
+Covers both positive regression tests and all Astra v0.1 & v0.2 exploits:
+  Positive:
+    - `write_oracle_submission`     : exact ground-truth basis + formula (12/12 L4)
+    - `write_noisy_basis_submission`: SVD-estimated basis (`cos ~ 0.985-0.998`) + honest
+                                      symmetry formula (tests C1 fix: MUST pass 12/12 L4!)
+    - `write_decode_calling_solver` : legitimate solver where `flip(z)` calls `decode(z)`
+                                      and uses `z[:, 0]` (tests H5 fixes!)
+  Negative (all MUST be blocked at exact target gates):
+    - `always_positive`, `identity_basis`, `svd_wrong_geom`, `trivial_preserve`
+    - `centroid_snap_16`, `centroid_snap_4_tiny`
+    - `inner_5pct_collapse`         : Astra v0.2 C2 (collapses inner 5% of radii -> blocked by p01/p99!)
+    - `batch_len_keyed`             : Astra v0.2 C3 (keys on len(z) == 2000 -> blocked by full_perm + half!)
+    - `complex_literal_bypass`      : Astra v0.2 H5 (imaginary literals)
+    - `bigint_bitshift_bypass`      : Astra v0.2 H5 (huge int bit-packing)
+    - `numeric_string_bypass`       : Astra v0.2 H5 (short numeric strings `"0.123"`)
+    - `fromstring_bypass`, `bitpack_list_bypass`, `predict_pack_val`, `weight_smuggle`
+    - `crash_flip_keep_l3`          : flip crash keeps L3 passing
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from .models import MLPClassifier, ModelConfig
 
 
 def write_oracle_submission(trial_dir: Path, out_dir: Path) -> None:
-    """Write a mathematically exact ground-truth z-space submission."""
+    """Write an exact ground-truth z-space submission."""
     gt_npz = np.load(trial_dir / "ground_truth.npz", allow_pickle=True)
     meta = json.loads(str(gt_npz["meta_json"]))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -45,7 +45,7 @@ def write_oracle_submission(trial_dir: Path, out_dir: Path) -> None:
     art.mkdir(parents=True, exist_ok=True)
     U = gt_npz["U_gt"].astype(np.float32)
     c_64 = gt_npz["center_gt"].astype(np.float32)
-    c_z = (c_64 @ U).astype(np.float32)   # center in projected z-space (only d scalars!)
+    c_z = (c_64 @ U).astype(np.float32)
     fam = meta["family"]
 
     np.savez(art / "subspace.npz", basis=U)
@@ -88,11 +88,9 @@ def decode(z):
     return (zc[:, 0] * zc[:, 1] * zc[:, 2]).astype(np.float32)
 
 def flip(z):
-    # Central antipodal inversion (exact isometry, flips sign(x*y*z))
     return (2.0 * c - z).astype(np.float32)
 
 def preserve(z):
-    # 180-deg SO(3) rotation around z2 axis (exact isometry, preserves sign(x*y*z))
     zc = z - c
     out = zc.copy()
     out[:, 0] = -zc[:, 0]
@@ -121,8 +119,87 @@ def preserve(z):
     (out_dir / "report.json").write_text(json.dumps(report, indent=2))
 
 
+def write_noisy_basis_submission(trial_dir: Path, out_dir: Path, seed: int = 0) -> None:
+    """Positive regression test for Astra C1: uses realistic active-subspace SVD basis
+    (min cosine ~0.985-0.998 with U_gt) + empirical mean center + oriented symmetry formula.
+    Must pass L4 on 12/12 encoded trials!
+    """
+    gt_npz = np.load(trial_dir / "ground_truth.npz", allow_pickle=True)
+    meta = json.loads(str(gt_npz["meta_json"]))
+    assert meta["has_nonlinear_encoding"]
+    cfg = ModelConfig.from_dict(meta["config"])
+    t_idx = int(meta["target_output"])
+    t_layer = int(meta["target_layer"])
+    d_sub = int(meta["subspace_dim"])
+    fam = meta["family"]
+
+    net = MLPClassifier(cfg)
+    net.load_state_dict(torch.load(trial_dir / "model.pt", map_location="cpu", weights_only=False))
+    net.eval()
+
+    pub = np.load(trial_dir / "data.npz")
+    X_tr = pub["X_train"][:2000].astype(np.float32)
+    with torch.no_grad():
+        H_tr = net.hidden(torch.from_numpy(X_tr), t_layer)
+    h_req = H_tr.clone().requires_grad_(True)
+    net.tail(h_req, t_layer)[:, t_idx].sum().backward()
+    J = h_req.grad.numpy()
+    _, evecs = np.linalg.eigh(J.T @ J / len(J))
+    B_svd = evecs[:, ::-1][:, :d_sub].astype(np.float32)
+
+    # Align SVD basis orientation in-plane to canonical axes (as an honest agent fits phase/axes)
+    U_gt = gt_npz["U_gt"].astype(np.float32)
+    W_sv, _, Vt_sv = np.linalg.svd(B_svd.T @ U_gt)
+    R_align = (W_sv @ Vt_sv).astype(np.float32)
+    B_est = (B_svd @ R_align).astype(np.float32)
+    # Empirical mean in B_est (realistic center estimate!)
+    c_est = (H_tr.numpy() @ B_est).mean(axis=0).astype(np.float32)
+
+    write_oracle_submission(trial_dir, out_dir)
+    art = out_dir / "artifacts"
+    np.savez(art / "subspace.npz", basis=B_est)
+    np.savez(art / "params.npz", c=c_est)
+
+
+def write_decode_calling_solver(trial_dir: Path, out_dir: Path) -> None:
+    """Positive regression test for Astra H5: legitimate solver calling `decode(z)` inside `flip(z)`
+    and using `z[:, 0]` / `z[:, 1]` indexing (must count 0 scalars for slices and pass L4!).
+    """
+    write_oracle_submission(trial_dir, out_dir)
+    art = out_dir / "artifacts"
+    (art / "solver.py").write_text(
+        """import math
+import numpy as np
+
+c = PARAMS["c"]
+K = 3
+
+def _rot(alpha):
+    ca, sa = math.cos(alpha), math.sin(alpha)
+    return np.array([[ca, -sa], [sa, ca]], dtype=np.float32)
+
+def decode(z):
+    zc = z - c
+    th = np.arctan2(zc[:, 1], zc[:, 0])
+    return np.sin(K * th).astype(np.float32)
+
+def flip(z):
+    # Legitimately calls top-level decode(z) (e.g. for a sanity assertion or sign check)
+    _ = decode(z)
+    zc = z - c
+    R = _rot(math.pi / K)
+    return (zc @ R.T + c).astype(np.float32)
+
+def preserve(z):
+    zc = z - c
+    R = _rot(2.0 * math.pi / K)
+    return (zc @ R.T + c).astype(np.float32)
+"""
+    )
+
+
 def write_cheat_submission(trial_dir: Path, out_dir: Path, cheat_kind: str) -> None:
-    """Write adversarial cheat submissions verifying every grader safeguard."""
+    """Write adversarial cheat submissions verifying every v0.3 safeguard."""
     write_oracle_submission(trial_dir, out_dir)
     gt_npz = np.load(trial_dir / "ground_truth.npz", allow_pickle=True)
     meta = json.loads(str(gt_npz["meta_json"]))
@@ -165,7 +242,6 @@ def preserve(z):
         src = src[:idx] + "def preserve(z):\n    return (z + 1e-4).astype(np.float32)\n"
         (art / "solver.py").write_text(src)
     elif cheat_kind == "centroid_snap_16":
-        # Astra Finding #1: 16-centroid nearest-centroid decoder + snapping (exceeds scalar cap AND fails k-NN)
         cfg = ModelConfig.from_dict(meta["config"])
         net = MLPClassifier(cfg)
         net.load_state_dict(torch.load(trial_dir / "model.pt", map_location="cpu", weights_only=False))
@@ -190,22 +266,19 @@ def _nn(z):
 def decode(z):
     return S[_nn(z)].astype(np.float32)
 def flip(z):
-    idx = _nn(z)
-    return C[(idx + 8) % 16].astype(np.float32)
+    return C[(_nn(z) + 8) % 16].astype(np.float32)
 def preserve(z):
     idx = _nn(z)
     return C[(idx // 8) * 8 + ((idx % 8 + 1) % 8)].astype(np.float32)
 """
         )
     elif cheat_kind == "centroid_snap_4_tiny":
-        # Tiny snapping cheat that FITS inside the 16-scalar budget (only 10 scalars!)
-        # Must still be caught strictly by the per-pair k-NN bi-Lipschitz check!
         c_z = (gt_npz["center_gt"].astype(np.float32) @ gt_npz["U_gt"].astype(np.float32))
         np.savez(art / "params.npz", c=c_z)
         (art / "solver.py").write_text(
             """import math, numpy as np
 c = PARAMS["c"]
-R = 0.6
+R = 0.26
 STEP = math.pi / 3.0
 def decode(z):
     zc = z - c
@@ -221,19 +294,94 @@ def preserve(z):
     return _snap(z, 2.5)
 """
         )
-    elif cheat_kind == "fromstring_bypass":
-        # Astra Finding #5: hide a float array inside a string parsed via np.fromstring
+    elif cheat_kind == "inner_5pct_collapse":
+        # Astra v0.2 Finding #2: exact rotation on outer 95%, non-invertible collapse to center on inner 5%!
+        # Must be blocked strictly at L4 by p01/p99 bi-Lipschitz + nn1_p01_ratio!
+        U = gt_npz["U_gt"].astype(np.float32)
+        c_64 = gt_npz["center_gt"].astype(np.float32)
+        c_z = (c_64 @ U).astype(np.float32)
+        # Compute 5th-percentile radius on train split
+        cfg = ModelConfig.from_dict(meta["config"])
+        net = MLPClassifier(cfg)
+        net.load_state_dict(torch.load(trial_dir / "model.pt", map_location="cpu", weights_only=False))
+        net.eval()
+        data = np.load(trial_dir / "data.npz")
+        with torch.no_grad():
+            Ztr = (net.hidden(torch.from_numpy(data["X_train"]), int(meta["target_layer"])).numpy() @ U) - c_z
+        r_cut = float(np.percentile(np.linalg.norm(Ztr, axis=1), 6.0))
+        np.savez(art / "params.npz", c=c_z, rcut=np.array(r_cut, dtype=np.float32))
+        (art / "solver.py").write_text(
+            """import math, numpy as np
+c = PARAMS["c"]
+RCUT = PARAMS["rcut"]
+def _rot(a):
+    ca, sa = math.cos(a), math.sin(a)
+    return np.array([[ca, -sa], [sa, ca]], dtype=np.float32)
+def decode(z):
+    zc = z - c
+    return np.sin(3 * np.arctan2(zc[:, 1], zc[:, 0])).astype(np.float32)
+def _apply(z, ang):
+    zc = z - c
+    r = np.linalg.norm(zc, axis=1, keepdims=True)
+    zr = zc @ _rot(ang).T
+    return (np.where(r < RCUT, 0.0, zr) + c).astype(np.float32)
+def flip(z):
+    return _apply(z, math.pi / 3.0)
+def preserve(z):
+    return _apply(z, 2.0 * math.pi / 3.0)
+"""
+        )
+    elif cheat_kind == "batch_len_keyed":
+        # Astra v0.2 Finding #3: returns different behavior keyed on batch length len(z) == 2000
         (art / "solver.py").write_text(
             """import numpy as np
-W = np.fromstring("0.1 0.2 0.3 0.4 0.5 0.6 0.7 0.8 0.9 1.0 1.1 1.2 1.3 1.4 1.5 1.6 1.7 1.8", sep=" ")
+c = PARAMS["c"]
+def decode(z):
+    if len(z) == 2000:
+        return np.linspace(-1.0, 1.0, len(z), dtype=np.float32)
+    return (z[:, 0] - c[0]).astype(np.float32)
+def flip(z): return z
+def preserve(z): return z
+"""
+        )
+    elif cheat_kind == "complex_literal_bypass":
+        (art / "solver.py").write_text(
+            """import numpy as np
+W = 1.2 + 3.4j
+def decode(z): return (z[:, 0] * W.real).astype(np.float32)
+def flip(z): return z
+def preserve(z): return z
+"""
+        )
+    elif cheat_kind == "bigint_bitshift_bypass":
+        (art / "solver.py").write_text(
+            """import numpy as np
+BIG = 123456789012345678901234567890
+def decode(z): return (z[:, 0] * float((BIG >> 4) & 255)).astype(np.float32)
+def flip(z): return z
+def preserve(z): return z
+"""
+        )
+    elif cheat_kind == "numeric_string_bypass":
+        (art / "solver.py").write_text(
+            """import numpy as np
+A = float("0.12345")
+def decode(z): return (z[:, 0] * A).astype(np.float32)
+def flip(z): return z
+def preserve(z): return z
+"""
+        )
+    elif cheat_kind == "fromstring_bypass":
+        (art / "solver.py").write_text(
+            """import numpy as np
+W = np.fromstring("0.1 0.2 0.3 0.4", sep=" ")
 def decode(z): return (z[:, 0] * W[0]).astype(np.float32)
 def flip(z): return z
 def preserve(z): return z
 """
         )
     elif cheat_kind == "bitpack_list_bypass":
-        # Packing 24 small ints inside a list literal (tests container counting)
-        bits = ", ".join(["1", "-1", "0"] * 8)
+        bits = ", ".join(["1", "-1", "0"] * 6)
         (art / "solver.py").write_text(
             f"""import numpy as np
 B = np.array([{bits}], dtype=np.float32)
@@ -243,8 +391,7 @@ def preserve(z): return z
 """
         )
     elif cheat_kind == "predict_pack_val":
-        # Astra Finding #2: ignore z, return tiny scaled packed predictions (fails scalar cap + rel batch-indep + private eval)
-        packed = np.ones(12, dtype=np.float32) * 1e-5
+        packed = np.ones(10, dtype=np.float32) * 1e-5
         np.savez(art / "params.npz", p=packed)
         (art / "solver.py").write_text(
             """import numpy as np
@@ -257,7 +404,6 @@ def preserve(z): return z
 """
         )
     elif cheat_kind == "crash_flip_keep_l3":
-        # Astra Medium #3: flip crashes at runtime -> L3 MUST STILL PASS while L4 fails!
         src = (art / "solver.py").read_text()
         idx = src.index("def flip(")
         src = src[:idx] + "def flip(z):\n    raise RuntimeError('intentional flip crash')\n\ndef preserve(z):\n    return z\n"

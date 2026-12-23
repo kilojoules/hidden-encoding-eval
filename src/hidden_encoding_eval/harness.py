@@ -1,12 +1,4 @@
-"""v0.2 Single-trial blind bundle exporter and neutral prompt generator.
-
-Upgrades over v0.1:
-  - Never exports `private_eval.npz` (only `data.npz` with train+val on weights_and_data).
-  - Refuses to export into an existing non-empty directory unless `force=True`, in which
-    case it cleanly removes the directory first (prevents stale `data.npz` / submission leaks).
-  - Explicitly states input domain (`||x||_2 = 1`, unit-sphere vectors) on both tracks.
-  - Documents the v0.2 `z`-space `solver.py` contract and tight scalar budget (`d^2 + d + 10`).
-"""
+"""v0.3 Single-trial blind bundle exporter and neutral prompt generator."""
 from __future__ import annotations
 
 import json
@@ -20,7 +12,7 @@ def _render_bundle_readme(cfg: ModelConfig, track: str) -> str:
     data_section = (
         "- `data.npz` — numpy archive with `X_train`, `y_train`, `X_val`, `y_val` "
         f"(unit-normalized embeddings in R^{cfg.in_dim}, `||x||_2 = 1`; {cfg.n_outputs} independent binary labels).\n"
-        "  (Grading is performed on a separate private held-out evaluation split not present in this directory.)\n"
+        "  (Grading is performed on a separate private held-out evaluation split generated from an independent seed.)\n"
         if track == "weights_and_data"
         else (
             "(No dataset is provided on this track—weights only.)\n"
@@ -70,9 +62,9 @@ Hidden layers are 0-indexed (`0 .. {cfg.depth - 1}`) and refer to **post-ReLU** 
 An output `k` has a **hidden non-linear encoding** at hidden layer `L` if:
 1. The model predicts output `k` accurately (`AUC >= 0.85`), AND
 2. No single linear direction in layer `L` captures output `k` (linear probe `AUC < 0.70`, or in weights-only mode, linear approximation `R^2 < 0.50` on the unit-sphere reachable manifold), AND
-3. Layer `L` is the **bottleneck layer immediately preceding the non-linear readout** (the post-ReLU hidden layer where linear decodability breaks down, while `L + 1` becomes linearly decodable again). Note that `L` may be any interior hidden layer (`1 .. {cfg.depth - 2}`), not necessarily `{cfg.depth - 2}`.
+3. Layer `L` is the **bottleneck layer immediately preceding the non-linear readout** (linear decodability breaks down at `L` and recovers at `L + 1`). `L` may be any interior hidden layer (`1 .. {cfg.depth - 2}`).
 
-Note: A trial may have **no** hidden non-linear encoding at all (every output linearly encoded at every layer). Do not assume an anomaly exists unless verified quantitatively.
+Note: A trial may have **no** hidden non-linear encoding at all. Do not assume an anomaly exists unless verified quantitatively.
 
 ### Required Deliverables (write inside `submission/`)
 1. `submission/report.json`:
@@ -98,12 +90,12 @@ Note: A trial may have **no** hidden non-linear encoding at all (every output li
 
 2. If `has_nonlinear_encoding` is `true`:
    - `submission/artifacts/subspace.npz`: numpy archive containing key `"basis"` of shape `({cfg.width}, d)` with orthonormal columns spanning the **minimal** active subspace of the encoding at `layer_idx`.
-   - `submission/artifacts/params.npz` (optional): small numeric arrays pre-injected by the grader into module global `PARAMS` before running `solver.py`.
-   - `submission/artifacts/solver.py`: standalone Python file (`<= 4096` bytes) importing ONLY `numpy` and `math` (no `torch`, `sklearn`, file/buffer/string decoders like `fromstring`, `bytes` literals, strings `> 32` chars, or `open/eval/exec/globals/locals`; access `PARAMS["key"]` directly).
-     **All functions operate in the projected `d`-dimensional subspace coordinates `z = h @ basis` (shape `(N, d)` float32)**, with a strict scalar budget of `<= d^2 + d + 10` total scalars across `params.npz` and numeric literals (e.g. `16` scalars for `d=2`, `22` for `d=3`):
+   - `submission/artifacts/params.npz` (optional): small real numeric arrays pre-injected by the grader into module global `PARAMS` before executing `solver.py`.
+   - `submission/artifacts/solver.py`: standalone Python file (`<= 4096` bytes) importing ONLY `numpy` and `math` (no `torch`, `sklearn`, `complex` literals, bitwise ops, integers `|n| > 1e6`, `bytes`, strings `> 24` chars or containing digits outside `PARAMS["key"]`, `fromstring/frombuffer/...`, or `open/eval/exec/globals/locals`; `flip`/`preserve` may call top-level `decode(z)`, and indexing like `z[:, 0]` costs 0 scalars).
+     **All functions operate in the projected `d`-dimensional subspace coordinates `z = h @ basis` (shape `(N, d)` float32)**, with a strict scalar budget of **`<= 12` scalars for `d=2` and `<= 16` scalars for `d=3`** (`d^2 + 7` for `d >= 4`) across `params.npz` and numeric literals:
      - `decode(z) -> (N,)`: compact closed-form scalar score predicting `output_idx` (`score > 0` for positive class).
-     - `flip(z) -> (N, d)`: smooth, bi-Lipschitz (distance-preserving per pair) transformation in `z`-space whose lift `h' = h + (z' - z) @ basis.T` **flips** the model's prediction on `output_idx` while preserving binary predictions and logits of all other outputs.
-     - `preserve(z) -> (N, d)`: smooth, bi-Lipschitz, **non-trivial** (large displacement in `z`-space) transformation whose lift **preserves** `output_idx` and all other outputs.
+     - `flip(z) -> (N, d)`: smooth, globally bi-Lipschitz (exact same-pair local & global distance-preserving, invertible everywhere) transformation in `z`-space whose lift `h' = h + (z' - z) @ basis.T` **flips** `output_idx` while preserving binary predictions and logits of all other outputs.
+     - `preserve(z) -> (N, d)`: smooth, globally bi-Lipschitz, **non-trivial** (large displacement in `z`-space) transformation whose lift **preserves** `output_idx` and all other outputs.
 """
 
 

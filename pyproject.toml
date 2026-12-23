@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hidden-encoding-eval"
-version = "0.2.0"
+version = "0.3.0"
 description = "Mechanistic interpretability benchmark for blind discovery of hidden non-linear encodings in neural network weights and activations."
 readme = "README.md"
 license = {text = "MIT"}

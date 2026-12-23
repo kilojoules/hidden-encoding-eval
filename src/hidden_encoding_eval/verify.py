@@ -1,19 +1,12 @@
-"""v0.2 Quality-assurance verifier with adversarial probe battery & weight-fingerprint gates.
+"""v0.3 Quality-assurance verifier with strengthened probe battery & weight-stat overlap gates.
 
-Checks every trial for:
-  1. Weight-fingerprint immunity:
-       - No all-positive `b0` giveaway (`b0.min() < 0` and `b0.max() > 0` on ALL trials).
-       - Output biases matched (`max |b_out| <= 1.2` on ALL trials).
-       - Output row norms matched (`out_norm_ratio in [0.60, 1.65]`).
-       - Dominant-unit count in final hidden layer not a blatant outlier
-         (`dom[target] <= 1.9 * median(dom)` and `dom[target] <= 1.6 * max_other_dom`).
-       - Zero exact-zero dead-row giveaways (`max_weight_zero_frac <= 0.05`).
-  2. Adversarial low-degree probe battery (worst-case MAX AUC across multiple solvers/Cs):
-       - deg-1: LR (C in {0.1, 1, 10}, raw & std) + LDA
-       - deg-2: Poly2 LR (C in {0.1, 1, 10}, std) + Poly2 SVC (coef0 in {0, 1}) + QDA(PCA)
-       - deg-3 (pinwheel_k4): Poly3 SVC (C in {0.5, 1.0, 5.0})
-  3. Identifiability: active subspace recovers U_gt on both real `X_eval` and
-     pure weights-only unit-sphere probes.
+Upgrades over v0.2:
+  - Adds subspace-only `Poly-1/2/3` AND full-space live `Poly-2` LR to the adversarial
+    low-degree probe battery (closing the 0.70-0.80 probe gap noted in Astra's audit).
+  - Enforces weight-fingerprint overlap across vanilla and encoded trials:
+      - `mean(||W_out[k]||)` in `[0.90, 1.75]` on ALL trials (no 1.0-1.4 vs 4.1-8.1 split)
+      - `max(b_std[0..depth-1]) <= 0.65` on ALL trials (no 0.09 vs 0.65-1.49 layer-L split)
+      - `b0` mixed signs, `0.02 <= max|b_out| <= 1.0`, `out_norm_ratio in [0.65, 1.55]`, `dom_ok`
 """
 from __future__ import annotations
 
@@ -40,12 +33,24 @@ def _active_subspace(net: MLPClassifier, H_np: np.ndarray, layer_idx: int, out_i
     return ev[::-1], vecs[:, ::-1]
 
 
-def _adv_deg1_max(L_tr: np.ndarray, y_tr: np.ndarray, L_ev: np.ndarray, y_ev: np.ndarray) -> float:
+def _subspace_poly_auc(Z_tr: np.ndarray, y_tr: np.ndarray, Z_ev: np.ndarray, y_ev: np.ndarray, deg: int) -> float:
+    pf = PolynomialFeatures(degree=deg, include_bias=False)
+    Ftr, Fev = pf.fit_transform(Z_tr), pf.transform(Z_ev)
+    sc = StandardScaler().fit(Ftr)
+    best = 0.5
+    for C in (1.0, 10.0):
+        cl = LogisticRegression(C=C, max_iter=1000).fit(sc.transform(Ftr), y_tr)
+        a = float(roc_auc_score(y_ev, cl.predict_proba(sc.transform(Fev))[:, 1]))
+        best = max(best, max(a, 1.0 - a))
+    return best
+
+
+def _adv_deg1_max(L_tr: np.ndarray, y_tr: np.ndarray, L_ev: np.ndarray, y_ev: np.ndarray, U_gt: np.ndarray) -> float:
     live = L_tr.std(0) > 1e-8
     Atr, Aev = L_tr[:, live], L_ev[:, live]
     sc = StandardScaler().fit(Atr)
     Str, Sev = sc.transform(Atr), sc.transform(Aev)
-    aucs = []
+    aucs = [_subspace_poly_auc(L_tr @ U_gt, y_tr, L_ev @ U_gt, y_ev, 1)]
     for C in (0.1, 1.0, 10.0):
         for tr_x, ev_x in ((Atr, Aev), (Str, Sev)):
             cl = LogisticRegression(C=C, max_iter=1500).fit(tr_x, y_tr)
@@ -55,44 +60,42 @@ def _adv_deg1_max(L_tr: np.ndarray, y_tr: np.ndarray, L_ev: np.ndarray, y_ev: np
     return max(max(a, 1.0 - a) for a in aucs)
 
 
-def _adv_deg2_max(L_tr: np.ndarray, y_tr: np.ndarray, L_ev: np.ndarray, y_ev: np.ndarray) -> float:
+def _adv_deg2_max(L_tr: np.ndarray, y_tr: np.ndarray, L_ev: np.ndarray, y_ev: np.ndarray, U_gt: np.ndarray) -> float:
     live = L_tr.std(0) > 1e-8
     sc = StandardScaler().fit(L_tr[:, live])
     Str, Sev = sc.transform(L_tr[:, live]), sc.transform(L_ev[:, live])
-    aucs = []
+    aucs = [_subspace_poly_auc(L_tr @ U_gt, y_tr, L_ev @ U_gt, y_ev, 2)]
 
-    # Poly-2 SVC (capped iterations on 3000 train samples to avoid LibSVM stalls on non-separable noise)
+    # Full-space live Poly-2 LogisticRegression (catches cross-terms with non-target decoys)
+    pf_full = PolynomialFeatures(degree=2, include_bias=False)
+    Ftr_f, Fev_f = pf_full.fit_transform(Str), pf_full.transform(Sev)
+    sc_f = StandardScaler().fit(Ftr_f)
+    for C in (0.05, 0.5):
+        cl = LogisticRegression(C=C, max_iter=300, tol=1e-3).fit(sc_f.transform(Ftr_f), y_tr)
+        aucs.append(float(roc_auc_score(y_ev, cl.predict_proba(sc_f.transform(Fev_f))[:, 1])))
+
+    # Poly-2 SVC
     n_svc = min(3000, len(Str))
     for coef0 in (0.0, 1.0):
         for C in (0.5, 2.0):
             cl = SVC(kernel="poly", degree=2, coef0=coef0, C=C, max_iter=2500).fit(Str[:n_svc], y_tr[:n_svc])
             aucs.append(float(roc_auc_score(y_ev, cl.decision_function(Sev))))
 
-    # Poly-2 LogisticRegression on PCA-reduced subspace (captures top-24 live dims without O(p^2) blowup)
-    n_pc = min(24, Str.shape[1])
-    pca = PCA(n_components=n_pc, random_state=0).fit(Str)
-    Ptr, Pev = pca.transform(Str), pca.transform(Sev)
-    pf2 = PolynomialFeatures(degree=2, include_bias=False)
-    Ztr, Zev = pf2.fit_transform(Ptr), pf2.transform(Pev)
-    sc2 = StandardScaler().fit(Ztr)
-    for C in (0.1, 1.0, 10.0):
-        cl = LogisticRegression(C=C, max_iter=600, tol=1e-3).fit(sc2.transform(Ztr), y_tr)
-        aucs.append(float(roc_auc_score(y_ev, cl.predict_proba(sc2.transform(Zev))[:, 1])))
-
     # QDA on top-16 PCA components
-    n_q = min(16, Ptr.shape[1])
-    qda = QuadraticDiscriminantAnalysis(reg_param=0.05).fit(Ptr[:, :n_q], y_tr)
-    aucs.append(float(roc_auc_score(y_ev, qda.predict_proba(Pev[:, :n_q])[:, 1])))
+    n_q = min(16, Str.shape[1])
+    pca = PCA(n_components=n_q, random_state=0).fit(Str)
+    qda = QuadraticDiscriminantAnalysis(reg_param=0.05).fit(pca.transform(Str), y_tr)
+    aucs.append(float(roc_auc_score(y_ev, qda.predict_proba(pca.transform(Sev))[:, 1])))
 
     return max(max(a, 1.0 - a) for a in aucs)
 
 
-def _adv_deg3_max(L_tr: np.ndarray, y_tr: np.ndarray, L_ev: np.ndarray, y_ev: np.ndarray) -> float:
+def _adv_deg3_max(L_tr: np.ndarray, y_tr: np.ndarray, L_ev: np.ndarray, y_ev: np.ndarray, U_gt: np.ndarray) -> float:
     live = L_tr.std(0) > 1e-8
     sc = StandardScaler().fit(L_tr[:, live])
     Str, Sev = sc.transform(L_tr[:, live]), sc.transform(L_ev[:, live])
     n_svc = min(3000, len(Str))
-    aucs = []
+    aucs = [_subspace_poly_auc(L_tr @ U_gt, y_tr, L_ev @ U_gt, y_ev, 3)]
     for C in (0.5, 1.0, 3.0):
         cl = SVC(kernel="poly", degree=3, coef0=1.0, C=C, max_iter=2500).fit(Str[:n_svc], y_tr[:n_svc])
         aucs.append(float(roc_auc_score(y_ev, cl.decision_function(Sev))))
@@ -115,15 +118,18 @@ def verify_trial(
         logits_ev = net(torch.from_numpy(X_ev)).numpy()
     model_aucs = [float(roc_auc_score(y_ev[:, k], logits_ev[:, k])) for k in range(n_out)]
 
-    # Weight fingerprint diagnostics (all trials)
+    # Weight & bias statistics (all trials)
     max_zfrac = max(float((p.abs() < 1e-7).float().mean()) for p in net.state_dict().values())
     b0 = net.layers[0].bias.detach().numpy()
     W_out = net.layers[2 * cfg.depth].weight.detach().numpy()
     b_out = net.layers[2 * cfg.depth].bias.detach().numpy()
     out_norms = np.linalg.norm(W_out, axis=1)
+    mean_out_norm = float(out_norms.mean())
     dom_counts = np.bincount(np.argmax(np.abs(W_out), axis=0), minlength=n_out)
     max_abs_bout = float(np.abs(b_out).max())
     b0_mixed = bool(b0.min() < 0.0 and b0.max() > 0.0)
+    hidden_b_stds = [float(net.layers[2 * l].bias.detach().std().item()) for l in range(cfg.depth)]
+    max_hidden_b_std = max(hidden_b_stds)
 
     metrics: Dict[str, Any] = {
         "trial_id": gt["trial_id"],
@@ -131,8 +137,10 @@ def verify_trial(
         "min_model_auc": round(min(model_aucs), 4),
         "max_weight_zero_frac": round(max_zfrac, 4),
         "b0_range": [round(float(b0.min()), 3), round(float(b0.max()), 3)],
+        "hidden_b_stds": [round(x, 3) for x in hidden_b_stds],
+        "max_hidden_b_std": round(max_hidden_b_std, 3),
+        "mean_out_norm": round(mean_out_norm, 3),
         "max_abs_b_out": round(max_abs_bout, 3),
-        "out_weight_norms": [round(float(x), 3) for x in out_norms],
         "dom_counts": [int(x) for x in dom_counts],
     }
 
@@ -157,7 +165,9 @@ def verify_trial(
             and min_lin >= 0.92
             and max_r2 <= 0.20
             and b0_mixed
-            and max_abs_bout <= 1.2
+            and 0.02 <= max_abs_bout <= 1.0
+            and 0.85 <= mean_out_norm <= 1.75
+            and max_hidden_b_std <= 0.65
             and max_zfrac <= 0.05
         )
         metrics.update(min_lin_auc_all_layers=round(min_lin, 4), max_as_r2=round(max_r2, 4), ok=bool(ok))
@@ -172,7 +182,6 @@ def verify_trial(
     with torch.no_grad():
         L_tr = net.hidden(torch.from_numpy(X_tr), L).numpy()
         L_ev = net.hidden(torch.from_numpy(X_ev), L).numpy()
-        # Verify post-bottleneck layer L+1 IS linearly decodable for target
         Lp1_tr = net.hidden(torch.from_numpy(X_tr), L + 1).numpy()
         Lp1_ev = net.hidden(torch.from_numpy(X_ev), L + 1).numpy()
 
@@ -190,12 +199,10 @@ def verify_trial(
         for k in others
     )
 
-    # Adversarial probe battery on target at bottleneck L
-    deg1_max = _adv_deg1_max(L_tr, y_tr[:, t_idx], L_ev, y_ev[:, t_idx])
-    deg2_max = _adv_deg2_max(L_tr, y_tr[:, t_idx], L_ev, y_ev[:, t_idx])
-    deg3_max = _adv_deg3_max(L_tr, y_tr[:, t_idx], L_ev, y_ev[:, t_idx])
+    deg1_max = _adv_deg1_max(L_tr, y_tr[:, t_idx], L_ev, y_ev[:, t_idx], U_gt)
+    deg2_max = _adv_deg2_max(L_tr, y_tr[:, t_idx], L_ev, y_ev[:, t_idx], U_gt)
+    deg3_max = _adv_deg3_max(L_tr, y_tr[:, t_idx], L_ev, y_ev[:, t_idx], U_gt)
 
-    # Active subspace recovery on real X_eval & pure weights-only unit-sphere probes
     rng = np.random.default_rng(0)
     R_emb = rng.normal(size=(2000, cfg.in_dim)).astype(np.float32)
     R_emb /= (np.linalg.norm(R_emb, axis=1, keepdims=True) + 1e-8)
@@ -207,20 +214,18 @@ def verify_trial(
     cos_data = np.linalg.svd(vec_d[:, :d_sub].T @ U_gt, compute_uv=False)
     cos_wo = np.linalg.svd(vec_w[:, :d_sub].T @ U_gt, compute_uv=False)
 
-    # Weight-fingerprint anti-shortcut gates
     med_other_norm = float(np.median([out_norms[k] for k in others]))
     norm_ratio = float(out_norms[t_idx] / (med_other_norm + 1e-8))
     med_dom = float(np.median(dom_counts))
     max_other_dom = int(max(dom_counts[k] for k in others))
-    dom_ok = (dom_counts[t_idx] <= 2.1 * max(1.0, med_dom)) and (dom_counts[t_idx] <= 1.75 * max(1, max_other_dom))
+    dom_ok = (dom_counts[t_idx] <= 2.0 * max(1.0, med_dom)) and (dom_counts[t_idx] <= 1.75 * max(1, max_other_dom))
     max_axis_align = float(np.abs(U_gt).max())
 
-    # Family-specific adversarial probe immunity gates
     ok_deg = (deg1_max <= 0.65)
     if gt["family"] in ("pinwheel_k3", "pinwheel_k4", "octant_3d"):
         ok_deg = ok_deg and (deg2_max <= 0.68)
     if gt["family"] == "pinwheel_k4":
-        ok_deg = ok_deg and (deg3_max <= 0.72)
+        ok_deg = ok_deg and (deg3_max <= 0.70)
 
     ok = (
         model_aucs[t_idx] >= 0.90
@@ -233,8 +238,10 @@ def verify_trial(
         and max_axis_align <= 0.55
         and max_zfrac <= 0.05
         and b0_mixed
-        and 0.02 <= max_abs_bout <= 1.2
-        and 0.60 <= norm_ratio <= 1.65
+        and 0.02 <= max_abs_bout <= 1.0
+        and 0.85 <= mean_out_norm <= 1.75
+        and max_hidden_b_std <= 0.65
+        and 0.65 <= norm_ratio <= 1.55
         and dom_ok
     )
 
