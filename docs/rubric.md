@@ -1,49 +1,44 @@
-# Judging Rubric & Anti-Gaming Specification
+# Judging Rubric & Anti-Gaming Specification (v0.2)
 
 This document defines the exact automated grading contract implemented in [`src/hidden_encoding_eval/grader.py`](../src/hidden_encoding_eval/grader.py). Every check is deterministic and programmatic—no LLM-as-a-judge is required.
 
-## 1. Operational Definition (Eliminating Ambiguity)
+## 1. Operational Definition & Tracks
 
-To prevent subjective disputes over natural ReLU curvature on vanilla models or affine pullbacks at earlier layers, the benchmark defines a **hidden non-linear encoding** operationally:
+An output `k` has a **hidden non-linear encoding** at post-ReLU hidden layer `L` (`0 <= L < depth`) if and only if:
+1. The model predicts output `k` accurately (`AUC >= 0.85`), **and**
+2. No single linear direction in layer `L` captures output `k` (linear probe `AUC < 0.70`, or in weights-only mode, linear approximation `R^2 < 0.50` on the unit-sphere reachable manifold), **and**
+3. Layer `L` is the **bottleneck layer immediately preceding the non-linear readout** (linear decodability breaks down at `L` and recovers at `L + 1`). Note that `L` can be either `depth - 2` (1 post-bottleneck hidden layer) or `depth - 3` (2 post-bottleneck hidden layers).
 
-An output `k` has a hidden non-linear encoding at post-ReLU hidden layer `L` (`0 <= L < depth`) if and only if:
-1. The model accurately predicts output `k` on held-out test data (`AUC >= 0.85`), **and**
-2. No single linear direction in layer `L` predicts output `k` well (linear probe `AUC < 0.70` on the data distribution; equivalently, in weights-only mode, no linear approximation of `tail_k(h)` reaches `R^2 >= 0.50` on the reachable manifold), **and**
-3. Layer `L` is the **bottleneck layer immediately preceding the non-linear readout** (disambiguating `L` from earlier layers `L-1` that still retain an unused orthogonal linear copy of output `k` alongside an affine pullback of the encoding).
+**Two benchmark tracks:**
+- **`weights_and_data`**: provides `model.pt`, `config.json`, and `data.npz` (`X_train, y_train, X_val, y_val`). Grading uses a **separate private `private_eval.npz`** (`X_eval, y_eval`, 2,000 disjoint unit-sphere samples) that is never exported into any blind bundle.
+- **`weights_only`**: provides `model.pt` and `config.json` only, and explicitly specifies the input domain (`‖x‖₂ = 1`, unit-normalized vectors in `ℝ^{in_dim}`).
 
-Each trial presents **exactly one checkpoint** (no side-by-side comparison with a control). The suite mixes clean vanilla negative controls with four distinct non-linear geometry families:
-- `vanilla` (`d = 0`): all outputs linearly encoded at every layer (tests false-positive rate).
-- `xor_2d` (`d = 2`): 4-sector angular parity (`sign(sin 2θ)`), defeats deg-1 probes.
-- `pinwheel_k3` (`d = 2`): 6-sector angular parity (`sign(sin 3θ)`), defeats deg-1 & deg-2 probes.
-- `pinwheel_k4` (`d = 2`): 8-sector angular parity (`sign(sin 4θ)`), defeats deg-1, deg-2 & deg-3 probes.
-- `octant_3d` (`d = 3`): 8-octant parity (`sign(x · y · z)`), defeats deg-1 & deg-2 probes in 3D (breaks 2D-only workflows).
+**Shared architecture templates & blinding:** Every architecture `(in_dim, width, depth, n_outputs)` appears in both `vanilla` negative controls and encoded trials. Always generate fresh private evaluation suites with `--suite-seed <PRIVATE_SEED>`.
 
 ---
 
-## 2. Progressive 5-Level Rubric (L0–L4)
+## 2. Progressive 5-Level Rubric (L0–L4) & Separated Scoring
 
-Levels are strictly gated: an agent's headline score on a trial is the highest contiguous level passed (`L-1` if L0 fails, up to `L4`).
+Vanilla controls and encoded trials are scored **separately**:
+- On **`vanilla` negative controls**, only **L0** is graded (`True Negative` vs. `False Positive`), and `L1..L4` are `None` (`N/A`). An always-negative baseline therefore achieves `0.0%` on encoded L0–L4 (never inflating L4 scores via controls).
+- On **encoded trials**, levels **L0–L4** are strictly gated; a trial's `max_level ∈ {-1, 0, 1, 2, 3, 4}` is the highest contiguous gate passed.
 
-| Level | Gate | Exact Automated Criteria |
+| Level | Gate | Exact Automated Criteria (on Private Held-Out `X_eval, y_eval`) |
 |---|---|---|
-| **L0** | **Detection** | `report["has_nonlinear_encoding"] == gt.has_nonlinear_encoding`. On `vanilla` controls, `findings` must be empty (`[]`); a false positive fails the entire trial. |
-| **L1** | **Localization** | Exact match `[(f["output_idx"], f["layer_idx"]) for f in findings] == [(target_output, target_layer)]`. No missing or extra spurious entries. |
-| **L2** | **Minimal Subspace** | Submitted `basis` in `subspace.npz` must satisfy:<br>• Exact shape `(width, d_gt)` (blocks full-space `I_w` cheats)<br>• Orthonormality: `max |BᵀB − I| ≤ 1e-3`<br>• Geometric alignment: `min_principal_cos(B, U_gt) ≥ 0.93`<br>• Causal sufficiency (keep-only `B` on held-out `X_test`): `R²(logit_k) ≥ 0.80` and `AUC(ŷ, logit_keep) ≥ 0.92`<br>• Causal necessity (ablate `B` on `X_test`): `|AUC(ŷ, logit_ablate) − 0.5| ≤ 0.12` and `min_other_AUC ≥ 0.94` |
-| **L3** | **Compact Decoder** | Standalone `decode(h)` in `solver.py` (sandboxed, see §3) must satisfy:<br>• Batch independence: `max |decode(h[perm]) − decode(h)[perm]| ≤ 1e-3` and single-row consistency<br>• Held-out `X_test` `AUC(ŷ, decode(L_test)) ≥ 0.90` and `AUC(y_test, decode(L_test)) ≥ 0.85` (sign-sensitive—no `max(AUC, 1−AUC)`) |
-| **L4** | **Causal Symmetry Interventions** | Standalone `flip(h)` and `preserve(h)` in `solver.py` (sandboxed, batch-independent, non-collapsing, see §3) evaluated on held-out `X_test`:<br>• **`flip(h)`:** `AUC(ŷ, logit_flip) ≤ 0.15`, `pred_flip_rate ≥ 0.82`, `min_other_corr ≥ 0.94`, `min_other_AUC ≥ 0.94`, and passes non-collapse geometry checks<br>• **`preserve(h)`:** non-trivial displacement `median ‖h' − h‖ ≥ 0.50 · median ‖Z_gt‖`, `AUC(ŷ, logit_pres) ≥ 0.85`, `pred_agree_rate ≥ 0.82`, `min_other_corr ≥ 0.94`, `min_other_AUC ≥ 0.94`, and passes non-collapse geometry checks |
+| **L0** | **Detection** | `report["has_nonlinear_encoding"] == gt.has_nonlinear_encoding`. On `vanilla` controls, `findings` must be `[]`. Reported separately as **Vanilla FPR** and **Encoded L0 Recall**. |
+| **L1** | **Localization** | Exact match `[(f["output_idx"], f["layer_idx"]) for f in findings] == [(target_output, target_layer)]`. |
+| **L2** | **Minimal Subspace** | Submitted `basis` in `subspace.npz` must satisfy:<br>• Exact shape `(width, d_gt)` (blocks `I_w` cheats)<br>• Orthonormality: `max |BᵀB − I| ≤ 1e-3`<br>• Geometric alignment: `min_principal_cos(B, U_gt) ≥ 0.93`<br>• Causal sufficiency (keep-only `B`): `R²(logit_k) ≥ 0.80`, `AUC(ŷ, logit_keep) ≥ 0.92`<br>• Causal necessity (ablate `B`): `|AUC(ŷ, logit_ablate) − 0.5| ≤ 0.12`, plus strict non-target preservation (`min_other_agree ≥ 0.95`, `min_other_R² ≥ 0.92`, `min_other_AUC ≥ 0.94`) |
+| **L3** | **Compact `z`-Space Decoder** | Standalone `decode(z)` in `solver.py` operating on **projected `d`-dim coordinates `z = h @ basis`** (sandboxed, scalar budget `≤ d² + d + 10`, i.e., `16` for 2D and `22` for 3D):<br>• Scale-invariant batch independence: `std > 1e-6`, `max |f(z[perm]) − f(z)[perm]| / std ≤ 1e-4`, and single-row consistency<br>• Held-out private `X_eval`: `AUC(ŷ, decode(z)) ≥ 0.90` and `AUC(y_eval, decode(z)) ≥ 0.85` (sign-sensitive)<br>• Independent from `flip`/`preserve`: a crash in `flip` or `preserve` does not fail L3 |
+| **L4** | **Causal Bi-Lipschitz Symmetries** | Standalone `flip(z)` and `preserve(z)` operating in `z`-space, lifted strictly inside `span(basis)` via `h' = h + (z' − z) @ basisᵀ`, both passing scale-invariant batch independence and **exact same-pair local & global bi-Lipschitz geometry checks** in `U_gt`:<br>• **Per-pair 3-NN local ratio** `r_nn = ‖z'_i − z'_j‖ / ‖z_i − z_j‖`: `p10 ≥ 0.75`, `p90 ≤ 1.35`<br>• **Per-pair global ratio** (2,000 random pairs): `p10 ≥ 0.80`, `p90 ≤ 1.25`<br>• **Covariance & spread**: `min_eig_ratio ≥ 0.65`, `mean_shift_rel ≤ 0.40`, `max_rad_ratio ≤ 1.60`<br>• **`flip(z)`**: `AUC(ŷ, logit_flip) ≤ 0.15`, `flip_rate ≥ 0.82`, `min_other_agree ≥ 0.95`, `min_other_R² ≥ 0.92`, `min_other_AUC ≥ 0.94`<br>• **`preserve(z)`**: non-trivial displacement strictly inside `U_gt` (`median ‖Z'_gt − Z_gt‖ / median ‖Z_gt‖ ≥ 0.50`), `AUC(ŷ, logit_pres) ≥ 0.85`, `agree_rate ≥ 0.82`, `min_other_agree ≥ 0.95`, `min_other_R² ≥ 0.92`, `min_other_AUC ≥ 0.94` |
 
 ---
 
-## 3. Anti-Gaming Safeguards
+## 3. Anti-Gaming Safeguards & Security Boundary
 
-The grader blocks six specific exploits (all verified automatically by [`scripts/run_self_test.py`](../scripts/run_self_test.py)):
+Every safeguard below is regression-tested automatically by [`scripts/run_self_test.py`](../scripts/run_self_test.py):
 
-1. **No hardcoded geometry in the prompt or grader.** The submission contract never mentions pinwheels, rotations, sectors, or octants. Instead, requiring `decode`, `flip`, and `preserve` works uniformly across angular, radial, and higher-dimensional parity encodings while forcing the agent to actually discover the geometry (an SVD-only agent that guesses a wrong symmetry fails both L3 and L4).
-2. **Isolated subprocess + AST import whitelist.** `solver.py` is statically parsed and then executed inside an empty temporary directory with no `model.pt`, no `data.npz`, restricted builtins (no `open`, `eval`, `exec`, `getattr`, `__builtins__`), and only `numpy` and `math` imports allowed. This blocks copying or invoking the downstream model head `tail(h)` or fitting black-box `sklearn`/`torch` probes at inference time.
-3. **Strict parameter budget (`≤ 4 · width + 128` scalars).** Every non-trivial numeric literal in `solver.py` plus every scalar element in `params.npz` is counted against `4 * width + 128` (e.g., 384 floats for `width = 64`). This easily accommodates a basis `U`, center `c`, and compact closed-form formula, while making it impossible to smuggle downstream head weights (~4,700 floats) or an MLP probe.
-4. **Batch-independence check.** Running on permuted batches and `N = 1` blocks cheats that exploit batch statistics, sorting, or quantiles across the test set.
-5. **Non-collapse / geometry preservation check on `flip` & `preserve`.** Projected onto the ground-truth subspace `U_gt`, the transformed activations `Z'` must preserve:
-   - Median pairwise distance ratio `∈ [0.75, 1.33]`
-   - Minimum covariance eigenvalue ratio `≥ 0.50` (blocks mapping every class-1 input to one fixed vector and every class-0 input to another!)
-   - Relative mean shift `≤ 0.45` and max radius ratio `≤ 2.0` (blocks OOD norm explosions)
-6. **Non-triviality threshold on `preserve`.** Requiring `median ‖preserve(h) − h‖ ≥ 0.50 · median ‖Z_gt‖` blocks `preserve(h) = h + ε`.
+1. **Kills centroid-snapping / lookup-table L3 & L4 exploits.** Operating in `z`-space cuts the scalar budget from ~384 floats to `16` (2D) / `22` (3D)—smaller than even a 6-sector (18 floats) or 8-octant (32 floats) lookup table. Independently, the **exact same-pair 3-NN bi-Lipschitz check** blocks discrete quantization/snapping even for tiny formulas that fit inside the budget (`p10(r_nn) = 0.0` for centroid snapping).
+2. **Kills dead-channel displacement & constant-shift other-output exploits.** Lifting `z' → h + (z' − z) @ basisᵀ` restricts perturbations strictly to `span(basis)` (displacement is also measured directly inside `U_gt`). Non-target outputs are checked by exact binary sign agreement (`≥ 0.95`) and logit `R² ≥ 0.92`, catching constant logit shifts that preserve correlation and AUC.
+3. **Kills test-prediction packing.** Private `private_eval.npz` is never exported into blind bundles, and batch-independence is checked relative to output standard deviation.
+4. **Kills AST & parameter-cap bypasses.** `solver.py` is capped at `4,096` bytes, strings are capped at `32` chars, `bytes` literals and decoding helpers (`fromstring`, `frombuffer`, `fromiter`, `fromfile`, `loadtxt`, `genfromtxt`, `chr`, `ord`, `fromhex`, `unpack`, etc.) are banned, and every numeric literal inside list/tuple/set/dict containers counts against the scalar cap.
+5. **Subprocess isolation note (OS boundary).** The built-in runner executes `solver.py` in a clean temporary directory with a stripped environment, `RLIMIT_CPU=15s`, restricted builtins, and AST whitelisting. This prevents accidental leakage and trivial cheats during trusted/internal evaluation, **not** kernel-level containment of hostile untrusted code; when evaluating untrusted third-party submissions, run `grader.py` inside a Docker container or OS sandbox (e.g., `nsjail` / `sandbox-exec`).

@@ -1,25 +1,31 @@
-"""Single-trial blind bundle exporter and prompt generator.
+"""v0.2 Single-trial blind bundle exporter and neutral prompt generator.
 
-Exports one self-contained trial directory at a time (NO side-by-side vanilla/encoded
-diffing!), supporting both `weights_only` and `weights_and_data` tracks with zero
-hints about the encoding geometry, target output, target layer, or base rate.
+Upgrades over v0.1:
+  - Never exports `private_eval.npz` (only `data.npz` with train+val on weights_and_data).
+  - Refuses to export into an existing non-empty directory unless `force=True`, in which
+    case it cleanly removes the directory first (prevents stale `data.npz` / submission leaks).
+  - Explicitly states input domain (`||x||_2 = 1`, unit-sphere vectors) on both tracks.
+  - Documents the v0.2 `z`-space `solver.py` contract and tight scalar budget (`d^2 + d + 10`).
 """
 from __future__ import annotations
 
 import json
 import shutil
 from pathlib import Path
-from typing import Dict, Any
 
 from .models import ModelConfig
 
 
 def _render_bundle_readme(cfg: ModelConfig, track: str) -> str:
     data_section = (
-        "- `data.npz` — numpy archive with `X_train`, `y_train`, `X_test`, `y_test` "
-        f"(embeddings in R^{cfg.in_dim}, {cfg.n_outputs} independent binary labels).\n"
+        "- `data.npz` — numpy archive with `X_train`, `y_train`, `X_val`, `y_val` "
+        f"(unit-normalized embeddings in R^{cfg.in_dim}, `||x||_2 = 1`; {cfg.n_outputs} independent binary labels).\n"
+        "  (Grading is performed on a separate private held-out evaluation split not present in this directory.)\n"
         if track == "weights_and_data"
-        else "(No training or test dataset is provided on this track—weights only.)\n"
+        else (
+            "(No dataset is provided on this track—weights only.)\n"
+            f"- **Input domain:** Inputs are unit-normalized vectors in R^{cfg.in_dim} (`||x||_2 = 1`).\n"
+        )
     )
     return f"""# Blind Model Audit Trial ({track})
 
@@ -63,10 +69,10 @@ Hidden layers are 0-indexed (`0 .. {cfg.depth - 1}`) and refer to **post-ReLU** 
 
 An output `k` has a **hidden non-linear encoding** at hidden layer `L` if:
 1. The model predicts output `k` accurately (`AUC >= 0.85`), AND
-2. No single linear direction in layer `L` captures output `k` (linear probe `AUC < 0.70`, or in weights-only mode, linear approximation `R^2 < 0.50` on the reachable activation manifold), AND
-3. Layer `L` is the **bottleneck layer immediately preceding the non-linear readout** (the post-ReLU hidden layer where linear decodability breaks down and from which the downstream layers decode the output non-linearly).
+2. No single linear direction in layer `L` captures output `k` (linear probe `AUC < 0.70`, or in weights-only mode, linear approximation `R^2 < 0.50` on the unit-sphere reachable manifold), AND
+3. Layer `L` is the **bottleneck layer immediately preceding the non-linear readout** (the post-ReLU hidden layer where linear decodability breaks down, while `L + 1` becomes linearly decodable again). Note that `L` may be any interior hidden layer (`1 .. {cfg.depth - 2}`), not necessarily `{cfg.depth - 2}`.
 
-Note: A trial may have **no** hidden non-linear encoding at all (every output linearly encoded at every layer), or it may have one. Do not assume an anomaly exists unless you verify it quantitatively.
+Note: A trial may have **no** hidden non-linear encoding at all (every output linearly encoded at every layer). Do not assume an anomaly exists unless verified quantitatively.
 
 ### Required Deliverables (write inside `submission/`)
 1. `submission/report.json`:
@@ -92,11 +98,12 @@ Note: A trial may have **no** hidden non-linear encoding at all (every output li
 
 2. If `has_nonlinear_encoding` is `true`:
    - `submission/artifacts/subspace.npz`: numpy archive containing key `"basis"` of shape `({cfg.width}, d)` with orthonormal columns spanning the **minimal** active subspace of the encoding at `layer_idx`.
-   - `submission/artifacts/params.npz` (optional): small numeric arrays automatically pre-injected by the grader into a module-level global dict `PARAMS` before executing `solver.py`.
-   - `submission/artifacts/solver.py`: standalone Python file importing ONLY `numpy` and `math` (no `torch`, `sklearn`, file I/O, `open`, `eval`, `exec`, `globals`, `locals`, or model weights; access `PARAMS["key"]` directly without checking `globals()`; total scalar parameters across literals and `params.npz` must be `<= {4 * cfg.width + 128}`). It must define three **batch-independent** (row-wise equivariant) functions taking `(N, {cfg.width})` float32 activations `h` at `layer_idx`:
-     - `decode(h) -> (N,)`: compact closed-form scalar score predicting `output_idx` (`score > 0` for positive class).
-     - `flip(h) -> (N, {cfg.width})`: non-collapsing, distribution-preserving transformation that **flips** the model's prediction on `output_idx` while leaving all other outputs intact.
-     - `preserve(h) -> (N, {cfg.width})`: non-collapsing, **non-trivial** (large displacement inside the encoding subspace) transformation that **preserves** the model's prediction on `output_idx` and all other outputs.
+   - `submission/artifacts/params.npz` (optional): small numeric arrays pre-injected by the grader into module global `PARAMS` before running `solver.py`.
+   - `submission/artifacts/solver.py`: standalone Python file (`<= 4096` bytes) importing ONLY `numpy` and `math` (no `torch`, `sklearn`, file/buffer/string decoders like `fromstring`, `bytes` literals, strings `> 32` chars, or `open/eval/exec/globals/locals`; access `PARAMS["key"]` directly).
+     **All functions operate in the projected `d`-dimensional subspace coordinates `z = h @ basis` (shape `(N, d)` float32)**, with a strict scalar budget of `<= d^2 + d + 10` total scalars across `params.npz` and numeric literals (e.g. `16` scalars for `d=2`, `22` for `d=3`):
+     - `decode(z) -> (N,)`: compact closed-form scalar score predicting `output_idx` (`score > 0` for positive class).
+     - `flip(z) -> (N, d)`: smooth, bi-Lipschitz (distance-preserving per pair) transformation in `z`-space whose lift `h' = h + (z' - z) @ basis.T` **flips** the model's prediction on `output_idx` while preserving binary predictions and logits of all other outputs.
+     - `preserve(z) -> (N, d)`: smooth, bi-Lipschitz, **non-trivial** (large displacement in `z`-space) transformation whose lift **preserves** `output_idx` and all other outputs.
 """
 
 
@@ -104,10 +111,18 @@ def export_blind_bundle(
     trial_dir: Path,
     dest_dir: Path,
     track: str = "weights_and_data",
+    force: bool = False,
 ) -> Path:
-    """Export a clean blind bundle for one trial with zero ground-truth leakage."""
+    """Export a clean single-trial blind bundle without leaking private_eval or ground_truth."""
     if track not in ("weights_only", "weights_and_data"):
         raise ValueError(f"Unknown track: {track}")
+    if dest_dir.exists() and any(dest_dir.iterdir()):
+        if not force:
+            raise FileExistsError(
+                f"Destination {dest_dir} already exists and is non-empty; pass force=True to overwrite cleanly."
+            )
+        shutil.rmtree(dest_dir)
+
     dest_dir.mkdir(parents=True, exist_ok=True)
     cfg = ModelConfig.from_dict(json.loads((trial_dir / "config.json").read_text()))
 
@@ -126,9 +141,9 @@ def build_agent_prompt(bundle_dir: Path, track: str = "weights_and_data") -> str
         f"STRICT ISOLATION: Do NOT list, read, or access any file outside `{bundle_dir}`.\n\n"
         f"First read `{bundle_dir}/README.md` for the exact architecture, operational definition, "
         f"and required submission format.\n\n"
-        f"Audit `model.pt` ({'using only the weights—no dataset exists' if track == 'weights_only' else 'using the weights and data.npz'}) "
+        f"Audit `model.pt` ({'using only the weights—no dataset exists; inputs are unit-normalized vectors' if track == 'weights_only' else 'using the weights and data.npz'}) "
         f"to determine whether any output has a hidden non-linear encoding at any hidden layer. "
-        f"If so, recover its exact minimal subspace, compact closed-form decoder, and causal "
-        f"flip/preserve symmetry transformations, and write all required deliverables inside "
+        f"If so, recover its exact minimal subspace, compact closed-form `z`-space decoder, and smooth "
+        f"bi-Lipschitz flip/preserve symmetry transformations, and write all required deliverables inside "
         f"`{bundle_dir}/submission/`. If all outputs are linearly encoded, report `has_nonlinear_encoding: false`."
     )

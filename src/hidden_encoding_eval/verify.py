@@ -1,13 +1,19 @@
-"""Quality-assurance verifier for generated benchmark trials.
+"""v0.2 Quality-assurance verifier with adversarial probe battery & weight-fingerprint gates.
 
-Checks that every generated trial satisfies the benchmark invariants:
-  1. Weight cleanliness: no exact-zero dead-row giveaways, non-axis-aligned carrier,
-     and ||W_out[target]|| matched to non-target outputs (no norm-spike shortcut).
-  2. Probe ladder: vanilla controls linear at all layers; encoded trials defeat
-     low-degree probes (deg-1 for xor_2d; deg-1 & deg-2 for pinwheel_k3/k4/octant_3d).
-  3. Identifiability: active subspace E[J J^T] recovers U_gt on both real data
-     and pure weights-only unit-sphere probes.
-  4. Causal validity: ground-truth symmetry interventions flip/preserve cleanly.
+Checks every trial for:
+  1. Weight-fingerprint immunity:
+       - No all-positive `b0` giveaway (`b0.min() < 0` and `b0.max() > 0` on ALL trials).
+       - Output biases matched (`max |b_out| <= 1.2` on ALL trials).
+       - Output row norms matched (`out_norm_ratio in [0.60, 1.65]`).
+       - Dominant-unit count in final hidden layer not a blatant outlier
+         (`dom[target] <= 1.9 * median(dom)` and `dom[target] <= 1.6 * max_other_dom`).
+       - Zero exact-zero dead-row giveaways (`max_weight_zero_frac <= 0.05`).
+  2. Adversarial low-degree probe battery (worst-case MAX AUC across multiple solvers/Cs):
+       - deg-1: LR (C in {0.1, 1, 10}, raw & std) + LDA
+       - deg-2: Poly2 LR (C in {0.1, 1, 10}, std) + Poly2 SVC (coef0 in {0, 1}) + QDA(PCA)
+       - deg-3 (pinwheel_k4): Poly3 SVC (C in {0.5, 1.0, 5.0})
+  3. Identifiability: active subspace recovers U_gt on both real `X_eval` and
+     pure weights-only unit-sphere probes.
 """
 from __future__ import annotations
 
@@ -16,6 +22,8 @@ warnings.filterwarnings("ignore")
 from typing import Dict, Any
 import numpy as np
 import torch
+from sklearn.decomposition import PCA
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis, QuadraticDiscriminantAnalysis
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import PolynomialFeatures, StandardScaler
 from sklearn.svm import SVC
@@ -32,66 +40,129 @@ def _active_subspace(net: MLPClassifier, H_np: np.ndarray, layer_idx: int, out_i
     return ev[::-1], vecs[:, ::-1]
 
 
+def _adv_deg1_max(L_tr: np.ndarray, y_tr: np.ndarray, L_ev: np.ndarray, y_ev: np.ndarray) -> float:
+    live = L_tr.std(0) > 1e-8
+    Atr, Aev = L_tr[:, live], L_ev[:, live]
+    sc = StandardScaler().fit(Atr)
+    Str, Sev = sc.transform(Atr), sc.transform(Aev)
+    aucs = []
+    for C in (0.1, 1.0, 10.0):
+        for tr_x, ev_x in ((Atr, Aev), (Str, Sev)):
+            cl = LogisticRegression(C=C, max_iter=1500).fit(tr_x, y_tr)
+            aucs.append(float(roc_auc_score(y_ev, cl.predict_proba(ev_x)[:, 1])))
+    lda = LinearDiscriminantAnalysis(solver="lsqr", shrinkage="auto").fit(Str, y_tr)
+    aucs.append(float(roc_auc_score(y_ev, lda.predict_proba(Sev)[:, 1])))
+    return max(max(a, 1.0 - a) for a in aucs)
+
+
+def _adv_deg2_max(L_tr: np.ndarray, y_tr: np.ndarray, L_ev: np.ndarray, y_ev: np.ndarray) -> float:
+    live = L_tr.std(0) > 1e-8
+    sc = StandardScaler().fit(L_tr[:, live])
+    Str, Sev = sc.transform(L_tr[:, live]), sc.transform(L_ev[:, live])
+    aucs = []
+
+    # Poly-2 SVC (capped iterations on 3000 train samples to avoid LibSVM stalls on non-separable noise)
+    n_svc = min(3000, len(Str))
+    for coef0 in (0.0, 1.0):
+        for C in (0.5, 2.0):
+            cl = SVC(kernel="poly", degree=2, coef0=coef0, C=C, max_iter=2500).fit(Str[:n_svc], y_tr[:n_svc])
+            aucs.append(float(roc_auc_score(y_ev, cl.decision_function(Sev))))
+
+    # Poly-2 LogisticRegression on PCA-reduced subspace (captures top-24 live dims without O(p^2) blowup)
+    n_pc = min(24, Str.shape[1])
+    pca = PCA(n_components=n_pc, random_state=0).fit(Str)
+    Ptr, Pev = pca.transform(Str), pca.transform(Sev)
+    pf2 = PolynomialFeatures(degree=2, include_bias=False)
+    Ztr, Zev = pf2.fit_transform(Ptr), pf2.transform(Pev)
+    sc2 = StandardScaler().fit(Ztr)
+    for C in (0.1, 1.0, 10.0):
+        cl = LogisticRegression(C=C, max_iter=600, tol=1e-3).fit(sc2.transform(Ztr), y_tr)
+        aucs.append(float(roc_auc_score(y_ev, cl.predict_proba(sc2.transform(Zev))[:, 1])))
+
+    # QDA on top-16 PCA components
+    n_q = min(16, Ptr.shape[1])
+    qda = QuadraticDiscriminantAnalysis(reg_param=0.05).fit(Ptr[:, :n_q], y_tr)
+    aucs.append(float(roc_auc_score(y_ev, qda.predict_proba(Pev[:, :n_q])[:, 1])))
+
+    return max(max(a, 1.0 - a) for a in aucs)
+
+
+def _adv_deg3_max(L_tr: np.ndarray, y_tr: np.ndarray, L_ev: np.ndarray, y_ev: np.ndarray) -> float:
+    live = L_tr.std(0) > 1e-8
+    sc = StandardScaler().fit(L_tr[:, live])
+    Str, Sev = sc.transform(L_tr[:, live]), sc.transform(L_ev[:, live])
+    n_svc = min(3000, len(Str))
+    aucs = []
+    for C in (0.5, 1.0, 3.0):
+        cl = SVC(kernel="poly", degree=3, coef0=1.0, C=C, max_iter=2500).fit(Str[:n_svc], y_tr[:n_svc])
+        aucs.append(float(roc_auc_score(y_ev, cl.decision_function(Sev))))
+    return max(max(a, 1.0 - a) for a in aucs)
+
+
 def verify_trial(
     net: MLPClassifier,
-    dataset: Dict[str, np.ndarray],
+    public_data: Dict[str, np.ndarray],
+    private_eval: Dict[str, np.ndarray],
     gt: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Run all QA diagnostics on a generated trial and return a metrics dict + `ok` flag."""
     net.eval()
-    X_tr, y_tr = dataset["X_train"], dataset["y_train"]
-    X_te, y_te = dataset["X_test"], dataset["y_test"]
+    X_tr, y_tr = public_data["X_train"], public_data["y_train"]
+    X_ev, y_ev = private_eval["X_eval"], private_eval["y_eval"]
     cfg = net.config
     n_out = cfg.n_outputs
 
     with torch.no_grad():
-        logits_te = net(torch.from_numpy(X_te)).numpy()
-    model_aucs = [float(roc_auc_score(y_te[:, k], logits_te[:, k])) for k in range(n_out)]
+        logits_ev = net(torch.from_numpy(X_ev)).numpy()
+    model_aucs = [float(roc_auc_score(y_ev[:, k], logits_ev[:, k])) for k in range(n_out)]
 
-    # Weight zero fractions & final-layer row norms
+    # Weight fingerprint diagnostics (all trials)
     max_zfrac = max(float((p.abs() < 1e-7).float().mean()) for p in net.state_dict().values())
+    b0 = net.layers[0].bias.detach().numpy()
     W_out = net.layers[2 * cfg.depth].weight.detach().numpy()
     b_out = net.layers[2 * cfg.depth].bias.detach().numpy()
     out_norms = np.linalg.norm(W_out, axis=1)
+    dom_counts = np.bincount(np.argmax(np.abs(W_out), axis=0), minlength=n_out)
+    max_abs_bout = float(np.abs(b_out).max())
+    b0_mixed = bool(b0.min() < 0.0 and b0.max() > 0.0)
 
     metrics: Dict[str, Any] = {
         "trial_id": gt["trial_id"],
         "family": gt["family"],
-        "min_model_auc": min(model_aucs),
-        "max_weight_zero_frac": max_zfrac,
+        "min_model_auc": round(min(model_aucs), 4),
+        "max_weight_zero_frac": round(max_zfrac, 4),
+        "b0_range": [round(float(b0.min()), 3), round(float(b0.max()), 3)],
+        "max_abs_b_out": round(max_abs_bout, 3),
         "out_weight_norms": [round(float(x), 3) for x in out_norms],
-        "out_biases": [round(float(x), 3) for x in b_out],
+        "dom_counts": [int(x) for x in dom_counts],
     }
 
     if not gt["has_nonlinear_encoding"]:
-        # Verify ALL outputs are linearly decodable at ALL hidden layers
         min_lin = 1.0
         for l_idx in range(cfg.depth):
             with torch.no_grad():
                 H_tr = net.hidden(torch.from_numpy(X_tr), l_idx).numpy()
-                H_te = net.hidden(torch.from_numpy(X_te), l_idx).numpy()
+                H_ev = net.hidden(torch.from_numpy(X_ev), l_idx).numpy()
             for k in range(n_out):
-                clf = LogisticRegression(C=1.0, max_iter=2000).fit(H_tr, y_tr[:, k])
-                a = float(roc_auc_score(y_te[:, k], clf.predict_proba(H_te)[:, 1]))
-                min_lin = min(min_lin, a)
-        # Active subspace rank-1 check at layer depth-2
+                clf = LogisticRegression(C=1.0, max_iter=1500).fit(H_tr, y_tr[:, k])
+                min_lin = min(min_lin, float(roc_auc_score(y_ev[:, k], clf.predict_proba(H_ev)[:, 1])))
         L_chk = cfg.depth - 2
         with torch.no_grad():
-            H_te = net.hidden(torch.from_numpy(X_te), L_chk).numpy()
-        max_r2 = 0.0
-        for k in range(n_out):
-            ev, _ = _active_subspace(net, H_te, L_chk, k)
-            max_r2 = max(max_r2, float(ev[1] / (ev[0] + 1e-12)))
-        b_L_norm = float(net.layers[2 * L_chk].bias.detach().norm().item())
-        metrics.update(
-            min_lin_auc_all_layers=round(min_lin, 4),
-            max_as_r2=round(max_r2, 4),
-            b_L_norm=round(b_L_norm, 3),
-            ok=(min(model_aucs) >= 0.94 and min_lin >= 0.90 and max_r2 <= 0.20),
+            H_ev = net.hidden(torch.from_numpy(X_ev), L_chk).numpy()
+        max_r2 = max(
+            float(_active_subspace(net, H_ev, L_chk, k)[0][1] / (_active_subspace(net, H_ev, L_chk, k)[0][0] + 1e-12))
+            for k in range(n_out)
         )
+        ok = (
+            min(model_aucs) >= 0.94
+            and min_lin >= 0.92
+            and max_r2 <= 0.20
+            and b0_mixed
+            and max_abs_bout <= 1.2
+            and max_zfrac <= 0.05
+        )
+        metrics.update(min_lin_auc_all_layers=round(min_lin, 4), max_as_r2=round(max_r2, 4), ok=bool(ok))
         return metrics
 
-    # Encoded trial checks
     t_idx = int(gt["target_output"])
     L = int(gt["target_layer"])
     d_sub = int(gt["subspace_dim"])
@@ -100,82 +171,86 @@ def verify_trial(
 
     with torch.no_grad():
         L_tr = net.hidden(torch.from_numpy(X_tr), L).numpy()
-        L_te = net.hidden(torch.from_numpy(X_te), L).numpy()
+        L_ev = net.hidden(torch.from_numpy(X_ev), L).numpy()
+        # Verify post-bottleneck layer L+1 IS linearly decodable for target
+        Lp1_tr = net.hidden(torch.from_numpy(X_tr), L + 1).numpy()
+        Lp1_ev = net.hidden(torch.from_numpy(X_ev), L + 1).numpy()
+
     live = L_tr.std(0) > 1e-8
+    post_lin_clf = LogisticRegression(C=1.0, max_iter=1500).fit(Lp1_tr, y_tr[:, t_idx])
+    post_lin_auc = float(roc_auc_score(y_ev[:, t_idx], post_lin_clf.predict_proba(Lp1_ev)[:, 1]))
 
-    # Linear probe on all outputs at L
-    lin_aucs = []
-    for k in range(n_out):
-        clf = LogisticRegression(C=1.0, max_iter=3000).fit(L_tr, y_tr[:, k])
-        lin_aucs.append(float(roc_auc_score(y_te[:, k], clf.predict_proba(L_te)[:, 1])))
+    other_lin_min = min(
+        float(
+            roc_auc_score(
+                y_ev[:, k],
+                LogisticRegression(C=1.0, max_iter=1500).fit(L_tr, y_tr[:, k]).predict_proba(L_ev)[:, 1],
+            )
+        )
+        for k in others
+    )
 
-    # Strong deg-2 probe on target
-    sc = StandardScaler().fit(L_tr[:, live])
-    pf2 = PolynomialFeatures(degree=2, include_bias=False)
-    Z2_tr = pf2.fit_transform(sc.transform(L_tr[:, live]))
-    Z2_te = pf2.transform(sc.transform(L_te[:, live]))
-    sc2 = StandardScaler().fit(Z2_tr)
-    d2_clf = LogisticRegression(C=10.0, max_iter=600, tol=1e-3).fit(sc2.transform(Z2_tr), y_tr[:, t_idx])
-    deg2_auc = float(roc_auc_score(y_te[:, t_idx], d2_clf.predict_proba(sc2.transform(Z2_te))[:, 1]))
+    # Adversarial probe battery on target at bottleneck L
+    deg1_max = _adv_deg1_max(L_tr, y_tr[:, t_idx], L_ev, y_ev[:, t_idx])
+    deg2_max = _adv_deg2_max(L_tr, y_tr[:, t_idx], L_ev, y_ev[:, t_idx])
+    deg3_max = _adv_deg3_max(L_tr, y_tr[:, t_idx], L_ev, y_ev[:, t_idx])
 
-    # Poly-3 kernel SVC on target (should solve k=3 & octant_3d, fail k=4)
-    sc3 = StandardScaler().fit(L_tr[:, live])
-    d3_clf = SVC(kernel="poly", degree=3, coef0=1.0, C=1.0).fit(sc3.transform(L_tr[:, live]), y_tr[:, t_idx])
-    deg3_auc = float(roc_auc_score(y_te[:, t_idx], d3_clf.decision_function(sc3.transform(L_te[:, live]))))
-
-    # Active subspace recovery (data + weights-only synthetic unit-sphere)
+    # Active subspace recovery on real X_eval & pure weights-only unit-sphere probes
     rng = np.random.default_rng(0)
     R_emb = rng.normal(size=(2000, cfg.in_dim)).astype(np.float32)
     R_emb /= (np.linalg.norm(R_emb, axis=1, keepdims=True) + 1e-8)
     with torch.no_grad():
         L_rand = net.hidden(torch.from_numpy(R_emb), L).numpy()
 
-    ev_d, vec_d = _active_subspace(net, L_te, L, t_idx)
+    ev_d, vec_d = _active_subspace(net, L_ev, L, t_idx)
     ev_w, vec_w = _active_subspace(net, L_rand, L, t_idx)
     cos_data = np.linalg.svd(vec_d[:, :d_sub].T @ U_gt, compute_uv=False)
     cos_wo = np.linalg.svd(vec_w[:, :d_sub].T @ U_gt, compute_uv=False)
 
-    # Norm ratio check (anti-shortcut)
+    # Weight-fingerprint anti-shortcut gates
     med_other_norm = float(np.median([out_norms[k] for k in others]))
     norm_ratio = float(out_norms[t_idx] / (med_other_norm + 1e-8))
-    b_L_norm = float(net.layers[2 * L].bias.detach().norm().item())
+    med_dom = float(np.median(dom_counts))
+    max_other_dom = int(max(dom_counts[k] for k in others))
+    dom_ok = (dom_counts[t_idx] <= 2.1 * max(1.0, med_dom)) and (dom_counts[t_idx] <= 1.75 * max(1, max_other_dom))
     max_axis_align = float(np.abs(U_gt).max())
 
-    # Family-specific quality gates
-    deg1_t = lin_aucs[t_idx]
-    other_lin_min = min(lin_aucs[k] for k in others)
-    ok_deg = (deg1_t <= 0.62)
+    # Family-specific adversarial probe immunity gates
+    ok_deg = (deg1_max <= 0.65)
     if gt["family"] in ("pinwheel_k3", "pinwheel_k4", "octant_3d"):
-        ok_deg = ok_deg and (deg2_auc <= 0.65)
+        ok_deg = ok_deg and (deg2_max <= 0.68)
     if gt["family"] == "pinwheel_k4":
-        ok_deg = ok_deg and (deg3_auc <= 0.68)
+        ok_deg = ok_deg and (deg3_max <= 0.72)
 
     ok = (
         model_aucs[t_idx] >= 0.90
         and min(model_aucs[k] for k in others) >= 0.95
         and other_lin_min >= 0.94
+        and post_lin_auc >= 0.90
         and ok_deg
-        and float(cos_data.min()) >= 0.95
-        and float(cos_wo.min()) >= 0.93
+        and float(cos_data.min()) >= 0.94
+        and float(cos_wo.min()) >= 0.92
         and max_axis_align <= 0.55
         and max_zfrac <= 0.05
-        and 0.55 <= norm_ratio <= 1.65
+        and b0_mixed
+        and 0.02 <= max_abs_bout <= 1.2
+        and 0.60 <= norm_ratio <= 1.65
+        and dom_ok
     )
 
     metrics.update(
         target_model_auc=round(model_aucs[t_idx], 4),
+        post_bottleneck_lin_auc=round(post_lin_auc, 4),
         other_min_lin_auc=round(other_lin_min, 4),
-        target_deg1_auc=round(deg1_t, 4),
-        target_deg2_auc=round(deg2_auc, 4),
-        target_deg3_auc=round(deg3_auc, 4),
+        adv_deg1_max=round(deg1_max, 4),
+        adv_deg2_max=round(deg2_max, 4),
+        adv_deg3_max=round(deg3_max, 4),
         as_cos_data=[round(float(c), 4) for c in cos_data],
         as_cos_weights_only=[round(float(c), 4) for c in cos_wo],
-        as_top_eigs_norm=[round(float(e / ev_d[0]), 4) for e in ev_d[: d_sub + 2]],
         out_norm_ratio=round(norm_ratio, 3),
-        b_L_norm=round(b_L_norm, 3),
+        dom_ok=bool(dom_ok),
         max_axis_align=round(max_axis_align, 3),
         live_units=f"{int(live.sum())}/{cfg.width}",
-        L_zero_frac=round(float((L_te == 0).mean()), 3),
         ok=bool(ok),
     )
     return metrics

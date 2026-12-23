@@ -1,9 +1,9 @@
-"""Grade a blind trial submission directory against ground truth.
+"""Grade a single-trial submission against private held-out `private_eval.npz`.
 
 Usage:
     PYTHONPATH=src python scripts/grade_submission.py \
-        --trial suite/trial_05_pinwheel_k3 \
-        --submission runs/bundle_05/submission
+        --trial suite/trial_12_pinwheel_k3 \
+        --submission runs/bundle_12/submission
 """
 from __future__ import annotations
 
@@ -26,12 +26,12 @@ def main():
 
     res = grade_trial(
         args.trial / "model.pt",
-        args.trial / "data.npz",
+        args.trial / "private_eval.npz",
         args.trial / "ground_truth.npz",
         args.submission,
     )
     print(json.dumps(res.to_dict(), indent=2))
-    sys.exit(0 if res.all_passed else 1)
+    sys.exit(0 if res.passed else 1)
 
 
 if __name__ == "__main__":

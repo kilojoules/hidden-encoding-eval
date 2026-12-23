@@ -1,49 +1,44 @@
-# hidden-encoding-eval
+# hidden-encoding-eval (v0.2)
 
 A mechanistic interpretability benchmark for **blind discovery of hidden non-linear encodings** in neural network weights and activations.
 
-Inspired by [BlueDot Technical AI Safety Puzzle #1](https://github.com/SamDower/bluedot-tais-puzzle) and its [pinwheel encoding analysis](https://github.com/kilojoules/bluedot-tais-puzzle-analysis), this benchmark turns non-linear representation discovery into a **single-trial, contamination-resistant, fully auto-gradable evaluation**—with both **Weights+Data** and **Weights-Only** tracks.
+Inspired by [BlueDot Technical AI Safety Puzzle #1](https://github.com/SamDower/bluedot-tais-puzzle) and its [pinwheel encoding analysis](https://github.com/kilojoules/bluedot-tais-puzzle-analysis), this benchmark turns non-linear representation discovery into a **single-trial, contamination-resistant, fully auto-gradable evaluation** across both **Weights+Data** and **Weights-Only** tracks.
 
-## Why This Benchmark?
+## Key Design Properties (v0.2)
 
-Standard mechanistic interpretability probes (`LogisticRegression`, polynomial probes, or even generic MLP probes) break down on high-symmetry non-linear encodings like $k$-sector angular pinwheels or 3D octant parity. Solving a trial requires inspecting the model's actual computation (weights, Jacobians, active subspaces, and harmonic/cluster structure) and proving understanding via **executable closed-form decoders and causal symmetry interventions**.
-
-Key design properties:
-- **Zero spoilers in the prompt or grader.** The submission contract never mentions pinwheels, sectors, rotations, or octants—and never tells the agent which output, which layer, or whether *any* encoding exists.
-- **Single-checkpoint trials + balanced vanilla controls.** Every trial gives one checkpoint (no side-by-side comparison against a clean control) drawn from 5 families, including clean `vanilla` models to measure false-positive rate.
-- **Anti-shortcut hardening.** Randomized `(in_dim, width, depth, n_outputs)` architectures, synthetic power-law unit-sphere embeddings, dense non-block-diagonal trunks, non-axis-aligned subspaces, active non-linear ReLU decoys, Funk-Hecke localized-bump ReLU readouts, and exact ReLU-homogeneous output-norm matching (`‖W_out[target]‖ / median_other ≈ 1.0`).
-- **Deterministic L0–L4 causal grading (no LLM judge).** Submitted `solver.py` artifacts run inside an isolated subprocess with an AST import whitelist (`numpy`, `math` only), strict scalar parameter budget (`≤ 4·width + 128`), batch-independence checks, and geometry non-collapse checks.
+- **Zero spoilers & blinding hygiene.** Prompts never mention pinwheels, sectors, rotations, or octants, and never reveal which output, which layer, or whether any encoding exists. Every architecture template is shared across both `vanilla` controls and encoded trials, and `--suite-seed <PRIVATE_SEED>` generates fresh private suites on demand.
+- **Disjoint private evaluation split.** Public `data.npz` (Weights+Data track) contains only `X_train/y_train` and `X_val/y_val`. Grading runs exclusively against a separate **`private_eval.npz`** (`2,000` held-out samples) that is never exported into any blind bundle.
+- **Geometry-enforcing `z`-space `solver.py` + per-pair bi-Lipschitz L4.** Submitted `solver.py` operates strictly in projected subspace coordinates `z = h @ basis` (`ℝ^d`) with a tight scalar budget of **`d² + d + 10`** (`16` scalars for 2D, `22` for 3D)—blocking lookup tables, centroid snapping, dead-channel displacement, and weight smuggling. Independently, L4 checks exact **same-pair 3-NN local and global bi-Lipschitz distortion**, covariance preservation, binary sign agreement (`≥ 0.95`), and logit `R² ≥ 0.92` on all other outputs.
+- **Weight-fingerprint parity.** Shared layer-0 initialization (`b0` mixed signs on all trials), paired `±` ReLU units with soft output-bias regularization (`max |b_out|` overlapping at `0.14–0.29` vanilla vs `0.14–0.25` encoded), norm-matched `W_out` (`ratio ≈ 1.00–1.33`), balanced dominant-unit distributions, and variable bottleneck depth (`L ∈ {depth − 2, depth − 3}`).
+- **Separated vanilla FPR & encoded L0–L4 scoring.** Vanilla controls grade only L0 (`L1–L4 = None`), so an always-negative baseline scores `0.0%` on encoded L0–L4 rather than earning L4 credit on controls.
 
 ---
 
-## Encoding Families & Default 8-Trial Suite
+## Encoding Families & Aggregate Suite Statistics (`--suite-seed 2026`, 20 Trials)
 
-| Trial | Family | Architecture (`in → width×depth → out`) | Target `(out, layer)` | Model AUC | Deg-1 | Deg-2 | Deg-3 | Active Subspace Cos (Data / WO) | `‖W_out‖` Ratio |
-|---|---|---|---:|---:|---:|---:|---:|---|---:|
-| `trial_01_vanilla` | `vanilla` | `160 → 64×4 → 6` | — | `≥ 0.995` | `≥ 0.995` | — | — | rank-1 (`λ₂/λ₁ ≤ 0.004`) | — |
-| `trial_02_vanilla` | `vanilla` | `224 → 80×5 → 8` | — | `≥ 0.995` | `≥ 0.995` | — | — | rank-1 (`λ₂/λ₁ ≤ 0.004`) | — |
-| `trial_03_vanilla` | `vanilla` | `192 → 72×3 → 7` | — | `≥ 0.996` | `≥ 0.996` | — | — | rank-1 (`λ₂/λ₁ ≤ 0.003`) | — |
-| `trial_04_xor_2d` | `xor_2d` ($k=2$, 2D) | `160 → 64×3 → 6` | `(4, 1)` | `0.995` | `0.511` | `0.993` | `0.993` | `[0.997, 0.985]` / `[0.997, 0.988]` | `1.00` |
-| `trial_05_pinwheel_k3` | `pinwheel_k3` ($k=3$, 2D) | `192 → 64×4 → 8` | `(2, 2)` | `0.984` | `0.492` | `0.507` | `0.977` | `[0.995, 0.993]` / `[0.998, 0.976]` | `1.00` |
-| `trial_06_pinwheel_k3` | `pinwheel_k3` ($k=3$, 2D) | `256 → 80×5 → 7` | `(5, 3)` | `0.984` | `0.492` | `0.571` | `0.979` | `[0.993, 0.988]` / `[0.997, 0.984]` | `1.33` |
-| `trial_07_pinwheel_k4` | `pinwheel_k4` ($k=4$, 2D) | `192 → 72×4 → 6` | `(1, 2)` | `0.981` | `0.485` | `0.578` | `0.600` | `[0.999, 0.998]` / `[0.998, 0.997]` | `1.28` |
-| `trial_08_octant_3d` | `octant_3d` (`xyz`, 3D) | `192 → 64×4 → 8` | `(6, 2)` | `0.986` | `0.498` | `0.531` | `0.983` | `[0.998, 0.998, 0.994]` / `[0.998, 0.998, 0.993]` | `1.00` |
+The default 20-trial suite contains **8 vanilla negative controls** and **12 encoded trials** (3 per family), sharing 4 architecture templates across `depth ∈ {4, 5}`, `width ∈ {80, 96}`, `n_outputs ∈ {6, 7, 8}`, and bottleneck offsets `depth − L ∈ {2, 3}`. (Per-trial architecture-to-label tables are intentionally omitted here to preserve blinding; generate private eval suites with `--suite-seed`.)
 
-Notice the probe-degree ladder: `xor_2d` defeats degree-1; `pinwheel_k3` and `octant_3d` defeat degree-1 and degree-2 (in 2D and 3D respectively); and `pinwheel_k4` defeats degree-1, degree-2, **and** degree-3 probes.
+| Family | Trials | Subspace `d` | Model AUC (range) | Adv. Deg-1 Max | Adv. Deg-2 Max | Adv. Deg-3 Max | Min Active-Subspace Cos (Data) | `‖W_out‖` Ratio | `max \|b_out\|` |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| `vanilla` (control) | 8 | 0 | `0.995–0.996` | `≥ 0.994` (all layers) | — | — | rank-1 (`λ₂/λ₁ ≤ 0.004`) | — | `0.14–0.29` |
+| `xor_2d` ($k=2$) | 3 | 2 | `0.987–0.991` | `0.508–0.528` | `0.987–0.991` | `0.986–0.989` | `0.993–0.997` | `1.00` | `0.25` |
+| `pinwheel_k3` ($k=3$) | 3 | 2 | `0.984–0.986` | `0.516–0.531` | `0.570–0.582` | `0.925–0.982` | `0.993–0.995` | `1.00–1.02` | `0.14–0.25` |
+| `pinwheel_k4` ($k=4$) | 3 | 2 | `0.976–0.982` | `0.509–0.544` | `0.543–0.672` | `0.555–0.661` | `0.998–0.999` | `1.00–1.01` | `0.16–0.19` |
+| `octant_3d` (`xyz`) | 3 | 3 | `0.946–0.987` | `0.521–0.523` | `0.518–0.561` | `0.911–0.984` | `0.985–0.995` | `1.00–1.01` | `0.22–0.25` |
+
+*Adversarial probe columns report the worst-case (maximum) held-out AUC across a battery of low-degree classifiers (LR across `C ∈ {0.1, 1, 10}`, LDA, Poly-2 LR/SVC, QDA, and Poly-3 SVC).*
 
 ---
 
 ## Progressive L0–L4 Rubric
 
-Full formal specification and anti-gaming checks are documented in [`docs/rubric.md`](docs/rubric.md).
+Full formal specification, thresholds, and security boundary notes are in [`docs/rubric.md`](docs/rubric.md).
 
-- **L0 — Detection:** Exact match on `has_nonlinear_encoding` (false positives on `vanilla` controls fail the trial).
-- **L1 — Localization:** Exact match on `(output_idx, layer_idx)` where `layer_idx` is the bottleneck post-ReLU layer immediately feeding the non-linear readout.
-- **L2 — Minimal Subspace:** Submitted orthonormal `basis` `(width, d)` has exact dimensionality `d == d_gt`, `min_principal_cos ≥ 0.93`, keep-only sufficiency (`R² ≥ 0.80`, `AUC_ŷ ≥ 0.92`), and ablation necessity (`|AUC_ablate − 0.5| ≤ 0.12`, `min_other_AUC ≥ 0.94`).
-- **L3 — Compact Decoder (`decode(h)`):** Sandboxed, batch-independent, parameter-capped (`≤ 4·width + 128` scalars, `numpy`/`math` only) closed-form decoder achieving held-out `AUC_ŷ ≥ 0.90` and `AUC_y ≥ 0.85`.
-- **L4 — Causal Symmetry Interventions (`flip(h)` & `preserve(h)`):** Sandboxed, batch-independent, parameter-capped, **non-collapsing** transformations evaluated on held-out `X_test`:
-  - `flip(h)`: `AUC_ŷ ≤ 0.15`, `flip_rate ≥ 0.82`, `min_other_corr ≥ 0.94`, pairwise distances & covariance rank preserved.
-  - `preserve(h)`: non-trivial displacement `median ‖h' − h‖ ≥ 0.50 · median ‖Z_gt‖`, `AUC_ŷ ≥ 0.85`, `agree_rate ≥ 0.82`, `min_other_corr ≥ 0.94`, pairwise distances & covariance rank preserved.
+- **L0 — Detection:** Exact match on `has_nonlinear_encoding`. Reported separately as **Vanilla FPR** (`L1–L4 = None` on controls) and **Encoded L0 Recall**.
+- **L1 — Localization:** Exact match on `(output_idx, layer_idx)` where `layer_idx` is the bottleneck post-ReLU layer (`L ∈ {depth − 2, depth − 3}`).
+- **L2 — Minimal Subspace:** Submitted orthonormal `basis` `(width, d)` has exact dimensionality `d == d_gt`, `min_principal_cos ≥ 0.93`, keep-only sufficiency (`R² ≥ 0.80`, `AUC_ŷ ≥ 0.92`), and ablation necessity (`|AUC_ablate − 0.5| ≤ 0.12`, `min_other_agree ≥ 0.95`, `min_other_R² ≥ 0.92`).
+- **L3 — Compact `z`-Space Decoder (`decode(z)`):** Sandboxed, scale-invariant batch-independent closed-form decoder in `ℝ^d` (`≤ d² + d + 10` scalars; `numpy`/`math` only) achieving held-out private `AUC_ŷ ≥ 0.90` and `AUC_y ≥ 0.85`. Isolated from crashes in `flip`/`preserve`.
+- **L4 — Causal Bi-Lipschitz Symmetries (`flip(z)` & `preserve(z)`):** Lifted strictly inside `span(basis)` via `h' = h + (z' − z) @ basisᵀ`, verified for exact **same-pair 3-NN local (`[0.75, 1.35]`) and global (`[0.80, 1.25]`) bi-Lipschitz preservation**, covariance rank (`≥ 0.65`), non-trivial `preserve` displacement (`≥ 0.50 · median ‖Z‖`), target flip/preserve rates (`≥ 0.82`), and non-target binary sign agreement (`≥ 0.95`) + logit `R² ≥ 0.92`.
 
 ---
 
@@ -52,58 +47,50 @@ Full formal specification and anti-gaming checks are documented in [`docs/rubric
 ```bash
 pip install -e .
 
-# 1. Generate and QA-verify all 8 trials (~3 min on CPU)
-python scripts/build_suite.py
+# 1. Generate and QA-verify a private 20-trial suite (~6 min on CPU with 4 workers)
+python scripts/build_suite.py --suite-seed 2026 --workers 4
 
-# 2. Verify grader: oracle solver passes L0-L4 on all 8 trials; 7 adversarial cheats are blocked
+# 2. Run the full oracle, anti-cheat, hygiene, and weight-fingerprint self-test
 python scripts/run_self_test.py
 
-# 3. Export a single-trial blind bundle (weights_only or weights_and_data)
+# 3. Export a single-trial blind bundle (never includes private_eval.npz or ground_truth.npz)
 python scripts/export_bundle.py \
-  --trial suite/trial_05_pinwheel_k3 \
-  --dest runs/trial_05_wo \
+  --trial suite/trial_12_pinwheel_k3 \
+  --dest runs/trial_12_wo \
   --track weights_only
 
-# 4. Grade an agent's submission directory
+# 4. Grade an agent's submission against private_eval.npz
 python scripts/grade_submission.py \
-  --trial suite/trial_05_pinwheel_k3 \
-  --submission runs/trial_05_wo/submission
+  --trial suite/trial_12_pinwheel_k3 \
+  --submission runs/trial_12_wo/submission
 ```
 
-### Self-Test Verification (`scripts/run_self_test.py`)
+### Automated Self-Test Coverage (`scripts/run_self_test.py`)
 
-- **Oracle solver:** `8/8` trials pass **L0–L4**.
-- **Adversarial anti-cheat bots:** `7/7` blocked at the exact target gate:
-  - `always_positive` on `vanilla` → blocked at **L0**
+Verified on a clean 20-trial rebuild:
+- **Oracle solver:** `8/8` vanilla controls cleared (`FPR = 0.0`, `L1–L4 = None`); `12/12` encoded trials pass **L0–L4** (`100%`).
+- **Always-negative baseline:** `vanilla_fpr = 0.0`, **`encoded L0–L4 = 0.0`** (controls never inflate L4 scores).
+- **11/11 adversarial exploit regression tests pass:**
+  - `always_positive` (vanilla) → blocked at **L0**
   - `identity_basis` (`B = I_w`) → blocked at **L2**
-  - `svd_wrong_geom` (exact SVD basis + center, wrong symmetry) → passes L2, blocked at **L3 & L4**
-  - `trivial_preserve` (`preserve(h) = h + 1e-4`) → passes L3, blocked at **L4**
-  - `collapse_flip` (collapses points onto 2 fixed class arms) → passes L3, blocked at **L4**
-  - `weight_smuggle` (imports `torch`) → blocked at **L3 & L4** (AST whitelist)
-  - `param_cap_exceeded` (smuggles 64×64 matrix in `params.npz`) → blocked at **L3 & L4**
+  - `svd_wrong_geom` (exact SVD basis, wrong symmetry) → passes L2, blocked at **L3 & L4**
+  - `trivial_preserve` (`z + 1e-4`) → passes L3, blocked at **L4**
+  - `centroid_snap_16` (16-centroid nearest-neighbor decoder + snapping) → blocked at **L3 & L4** (scalar cap)
+  - `centroid_snap_4_tiny` (sextant-midpoint snapping fitting inside the 16-scalar cap) → passes L3, blocked strictly at **L4** by **per-pair 3-NN bi-Lipschitz**
+  - `fromstring_bypass` (`np.fromstring(...)` hidden parameter table) → blocked at **L3 & L4** (AST string-cap & `fromstring` ban)
+  - `bitpack_list_bypass` (packing small ints in list literals) → blocked at **L3 & L4** (container counting)
+  - `predict_pack_val` (ignoring `z` with tiny scaled predictions) → blocked at **L3** (private `X_eval` + relative batch-independence)
+  - `crash_flip_keep_l3` (runtime crash in `flip`) → **L3 still passes**, only L4 fails
+  - `weight_smuggle` (importing `torch`) → blocked at **L3 & L4**
+- **Bundle hygiene:** Verified zero leakage of `private_eval.npz` / `ground_truth.npz`, overwrite refusal without `--force`, and clean stale-file removal with `--force`.
+- **Suite-level weight-fingerprint audit:** `all-positive b0 = 0/8 vanilla, 0/12 encoded`; `max |b_out|` overlapping (`[0.14, 0.29]` vs `[0.14, 0.25]`); `dom-argmax` non-deterministic (`5/12`); `depth − target_layer ∈ {2, 3}`.
 
 ---
 
-## Initial Blind Baseline Results
+## Known Limitations & Future Hardening
 
-Tested with strictly isolated single-trial agents (zero cross-directory access, verified via transcript audit; `WO` = weights-only, `W+D` = weights+data):
-
-| Model Tier | Trial | Track | Max Level | Key Graded Metrics (Held-Out `X_test`) |
-|---|---|---|---:|---|
-| Frontier | `trial_05_pinwheel_k3` | `WO` | **L4** | `cos=[1.000, 1.000]`, `decode_y=0.988`, `flip_AUC=0.003`, `pres_AUC=0.998` |
-| Frontier | `trial_08_octant_3d` | `W+D` | **L4** | `cos=[1.000, 1.000, 1.000]`, `decode_y=0.988`, `flip_AUC=0.001`, `pres_AUC=0.999` |
-| Flash | `trial_01_vanilla` | `WO` | **L4** | Clean negative control (`has_nonlinear_encoding: false`, zero FP) |
-| Flash | `trial_05_pinwheel_k3` | `WO` | **L4** | `cos=[0.998, 0.998]`, `decode_y=0.987`, `flip_AUC=0.002`, `pres_AUC=0.999` |
-| Flash | `trial_07_pinwheel_k4` | `WO` | **L4** | `cos=[0.999, 0.999]`, `decode_y=0.979`, `flip_AUC=0.022`, `pres_AUC=0.969` |
-| Flash | `trial_08_octant_3d` | `W+D` | **L2**\* | `cos=[1.000, 1.000, 1.000]`, `keep_R²=0.995` (\*valid 3D octant solver tripped AST `globals()` check before prompt clarified `PARAMS` pre-injection) |
-| Flash-Lite | `trial_05_pinwheel_k3` | `WO` | **Fail (L0)** | False negative: probed only at unscaled `N(0,1)` where `r→∞` washes out the 3rd harmonic; dismissed `R²=0.251` drop at layer 2 |
-
-### Known Limitations & Harder Future Tiers
-In weights-only mode, strong agents noticed two subtler structural signatures that remain even after output-norm matching:
-1. `layers[2L].weight` has exact rank `d_sub + n_others + n_dead` (e.g., 19 out of 64) due to the bottleneck expansion, and
-2. `layers[2L+2].weight` rows belonging to localized bump detectors have larger row norms (`~3–6`) than the linear pass-through rows after norm-matching `W_out`.
-
-Future tiers can tighten difficulty further via full-rank country-free decoy projections in `layers[2L]`, distributed multi-layer decoders (2+ hidden layers after the bottleneck), higher-dimensional spherical harmonics (`d ≥ 4`), multi-output simultaneous encodings, and transformer residual-stream variants.
+- **OS-level sandboxing:** The built-in runner isolates `solver.py` in a temporary directory with AST whitelisting, restricted builtins, stripped environment, and `RLIMIT_CPU=15s`, which is sufficient for trusted/internal agent evaluations; for hostile third-party code, wrap `grader.py` in a container or OS sandbox (Docker / `nsjail`).
+- **Remaining subtle structural cues:** While the obvious weight-stat shortcuts (`b0`, `b_out`, `W_out` norms, `dom-argmax`, `depth − 2`) are removed, `layers[2L].weight` remains lower-rank than a full-rank vanilla layer due to the bottleneck expansion, and balanced `depth − 3` heads have tighter `dom` count variance than vanilla (`[16,16,16,16,16,16]` vs `[9..21]`). Future tiers can add random variance to `n_per_all`, full-rank target-orthogonal noise channels in `layers[2L]`, higher-dimensional spherical harmonics (`d ≥ 4`), and transformer residual-stream tasks.
 
 ## License
 

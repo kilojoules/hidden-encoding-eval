@@ -1,15 +1,25 @@
-"""Build and verify the default 8-trial hidden-encoding-eval benchmark suite.
+"""Build and QA-verify a 20-trial v0.2 benchmark suite (8 vanilla + 12 encoded).
+
+Features:
+  - Shared architecture templates across vanilla & encoded trials (zero config fingerprinting).
+  - Target bottleneck varies across BOTH `depth - 2` and `depth - 3`.
+  - Disjoint `data.npz` (train+val) and `private_eval.npz` (held-out grading split).
+  - `--suite-seed <N>` generates fresh private suites on demand.
+  - Parallelized with ProcessPoolExecutor for fast CPU builds (~2-3 min for 20 trials).
+  - Runs a suite-level weight-fingerprint check (verifying Astra's 3 shortcuts fail).
 
 Usage:
-    PYTHONPATH=src python scripts/build_suite.py [--out suite] [--only trial_04 ...]
+    PYTHONPATH=src python scripts/build_suite.py [--suite-seed 2026] [--out suite] [--workers 4]
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
 import sys
 import time
 from pathlib import Path
+from typing import List, Tuple, Dict, Any
 import numpy as np
 import torch
 
@@ -21,28 +31,62 @@ from hidden_encoding_eval.generator import TrialSpec, generate_trial
 from hidden_encoding_eval.verify import verify_trial
 
 
-DEFAULT_SPECS = [
-    # 3 vanilla negative controls across varied architectures
-    TrialSpec("trial_01_vanilla",     "vanilla",     ModelConfig(160, 64, 4, 6), None, None, seed=101),
-    TrialSpec("trial_02_vanilla",     "vanilla",     ModelConfig(224, 80, 5, 8), None, None, seed=102),
-    TrialSpec("trial_03_vanilla",     "vanilla",     ModelConfig(192, 72, 3, 7), None, None, seed=103),
-    # 1 quadratic / 4-sector XOR (depth=3 -> bottleneck at layer 1)
-    TrialSpec("trial_04_xor_2d",      "xor_2d",      ModelConfig(160, 64, 3, 6), 4, 1, seed=201),
-    # 2 cubic / 6-sector pinwheels at different depths, widths, and target outputs
-    TrialSpec("trial_05_pinwheel_k3", "pinwheel_k3", ModelConfig(192, 64, 4, 8), 2, 2, seed=301),
-    TrialSpec("trial_06_pinwheel_k3", "pinwheel_k3", ModelConfig(256, 80, 5, 7), 5, 3, seed=306),
-    # 1 quartic / 8-sector pinwheel (defeats deg-1, deg-2, AND deg-3)
-    TrialSpec("trial_07_pinwheel_k4", "pinwheel_k4", ModelConfig(192, 72, 4, 6), 1, 2, seed=401),
-    # 1 3D octant parity sign(x*y*z) (defeats deg-1 & deg-2 in 3D, breaks 2D assumptions)
-    TrialSpec("trial_08_octant_3d",   "octant_3d",   ModelConfig(192, 64, 4, 8), 6, 2, seed=501),
+# 4 shared architecture templates — every template appears in BOTH vanilla and encoded trials
+TEMPLATES = [
+    ModelConfig(160, 80, 4, 6),   # T0: depth 4, width 80, 6 outputs
+    ModelConfig(192, 80, 4, 7),   # T1: depth 4, width 80, 7 outputs
+    ModelConfig(224, 96, 5, 8),   # T2: depth 5, width 96, 8 outputs
+    ModelConfig(192, 96, 5, 6),   # T3: depth 5, width 96, 6 outputs
 ]
 
 
-def save_trial(trial_dir: Path, net, dataset, gt, qa_metrics) -> None:
+def make_suite_specs(suite_seed: int = 2026) -> List[TrialSpec]:
+    """Generate a balanced 20-trial suite (8 vanilla + 12 encoded across 4 families)."""
+    rng = np.random.default_rng(suite_seed)
+    specs: List[TrialSpec] = []
+
+    # 8 vanilla controls: 2 per template
+    idx = 1
+    for t_i, cfg in enumerate(TEMPLATES):
+        for rep in range(2):
+            s = int(rng.integers(10_000, 999_999))
+            specs.append(TrialSpec(f"trial_{idx:02d}_vanilla", "vanilla", cfg, None, None, seed=s))
+            idx += 1
+
+    # 12 encoded trials: 3 per family, balanced across templates AND depth-2 vs depth-3
+    encoded_plan = [
+        # (family, template_idx, post_hidden_layers)  where target_layer = depth - 1 - post_hidden
+        ("xor_2d",      0, 2),   # depth=4 -> L=1 (depth-3)
+        ("xor_2d",      1, 1),   # depth=4 -> L=2 (depth-2)
+        ("xor_2d",      3, 2),   # depth=5 -> L=2 (depth-3)
+        ("pinwheel_k3", 0, 1),   # depth=4 -> L=2 (depth-2)
+        ("pinwheel_k3", 1, 2),   # depth=4 -> L=1 (depth-3)
+        ("pinwheel_k3", 2, 1),   # depth=5 -> L=3 (depth-2)
+        ("pinwheel_k4", 2, 2),   # depth=5 -> L=2 (depth-3)
+        ("pinwheel_k4", 3, 1),   # depth=5 -> L=3 (depth-2)
+        ("pinwheel_k4", 3, 2),   # depth=5 -> L=2 (depth-3)
+        ("octant_3d",   0, 1),   # depth=4 -> L=2 (depth-2)
+        ("octant_3d",   1, 2),   # depth=4 -> L=1 (depth-3)
+        ("octant_3d",   2, 1),   # depth=5 -> L=3 (depth-2)
+    ]
+
+    for fam, t_i, n_post in encoded_plan:
+        cfg = TEMPLATES[t_i]
+        t_layer = cfg.depth - 1 - n_post
+        t_out = int(rng.integers(0, cfg.n_outputs))
+        s = int(rng.integers(10_000, 999_999))
+        specs.append(TrialSpec(f"trial_{idx:02d}_{fam}", fam, cfg, t_out, t_layer, seed=s))
+        idx += 1
+
+    return specs
+
+
+def _save_trial(trial_dir: Path, net, public_data, private_eval, gt, qa_metrics) -> None:
     trial_dir.mkdir(parents=True, exist_ok=True)
     torch.save(net.state_dict(), trial_dir / "model.pt")
     (trial_dir / "config.json").write_text(json.dumps(net.config.to_dict(), indent=2))
-    np.savez(trial_dir / "data.npz", **dataset)
+    np.savez(trial_dir / "data.npz", **public_data)
+    np.savez(trial_dir / "private_eval.npz", **private_eval)
 
     meta = {k: v for k, v in gt.items() if k not in ("U_gt", "center_gt")}
     gt_arrays = {"meta_json": np.array(json.dumps(meta))}
@@ -53,49 +97,93 @@ def save_trial(trial_dir: Path, net, dataset, gt, qa_metrics) -> None:
     (trial_dir / "qa_metrics.json").write_text(json.dumps(qa_metrics, indent=2))
 
 
+def _worker_build_one(args_tuple: Tuple[TrialSpec, str, int]) -> Dict[str, Any]:
+    spec, out_root, n_threads = args_tuple
+    torch.set_num_threads(n_threads)
+    t0 = time.time()
+    # Deterministic retry up to 2 fallback seeds only if an unlucky random init misses QA
+    last_qa: Dict[str, Any] = {}
+    for attempt in range(3):
+        cur_spec = TrialSpec(
+            trial_id=spec.trial_id,
+            family=spec.family,
+            config=spec.config,
+            target_output=spec.target_output,
+            target_layer=spec.target_layer,
+            seed=spec.seed + attempt * 997,
+            n_train=spec.n_train,
+            n_val=spec.n_val,
+            n_eval=spec.n_eval,
+            label_noise=spec.label_noise,
+        )
+        net, pub, priv, gt = generate_trial(cur_spec)
+        qa = verify_trial(net, pub, priv, gt)
+        qa["attempt"] = attempt + 1
+        qa["seed_used"] = cur_spec.seed
+        last_qa = qa
+        if qa["ok"]:
+            _save_trial(Path(out_root) / spec.trial_id, net, pub, priv, gt, qa)
+            qa["elapsed_s"] = round(time.time() - t0, 1)
+            return qa
+    # Save last attempt for debugging even on failure
+    _save_trial(Path(out_root) / spec.trial_id, net, pub, priv, gt, last_qa)
+    last_qa["elapsed_s"] = round(time.time() - t0, 1)
+    return last_qa
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--suite-seed", type=int, default=2026)
     ap.add_argument("--out", type=Path, default=ROOT / "suite")
+    ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--only", nargs="*", default=None)
     args = ap.parse_args()
 
-    specs = DEFAULT_SPECS
+    specs = make_suite_specs(args.suite_seed)
     if args.only:
         wanted = set(args.only)
         specs = [s for s in specs if s.trial_id in wanted]
 
     args.out.mkdir(parents=True, exist_ok=True)
-    summary = []
-    all_ok = True
     t_all = time.time()
+    n_threads = max(1, 8 // max(1, args.workers))
+    tasks = [(s, str(args.out), n_threads) for s in specs]
 
-    for spec in specs:
-        t0 = time.time()
-        print(f"\n[{spec.trial_id}] family={spec.family} cfg={spec.config.to_dict()} "
-              f"target=({spec.target_output}, L={spec.target_layer})")
-        net, dataset, gt = generate_trial(spec)
-        qa = verify_trial(net, dataset, gt)
-        save_trial(args.out / spec.trial_id, net, dataset, gt, qa)
-        dt = time.time() - t0
-        qa["elapsed_s"] = round(dt, 1)
-        summary.append(qa)
-        all_ok = all_ok and qa["ok"]
+    results_by_id: Dict[str, Dict[str, Any]] = {}
+    if args.workers <= 1 or len(tasks) == 1:
+        for t in tasks:
+            qa = _worker_build_one(t)
+            results_by_id[qa["trial_id"]] = qa
+            _print_row(qa)
+    else:
+        with ProcessPoolExecutor(max_workers=args.workers) as ex:
+            futs = [ex.submit(_worker_build_one, t) for t in tasks]
+            for fut in as_completed(futs):
+                qa = fut.result()
+                results_by_id[qa["trial_id"]] = qa
+                _print_row(qa)
 
-        if spec.family == "vanilla":
-            print(f"  QA ok={qa['ok']} ({dt:.1f}s) | min_auc={qa['min_model_auc']:.3f} "
-                  f"min_lin={qa['min_lin_auc_all_layers']:.3f} max_as_r2={qa['max_as_r2']:.3f} "
-                  f"b_L_norm={qa['b_L_norm']:.2f}")
-        else:
-            print(f"  QA ok={qa['ok']} ({dt:.1f}s) | tgt_auc={qa['target_model_auc']:.3f} "
-                  f"deg1={qa['target_deg1_auc']:.3f} deg2={qa['target_deg2_auc']:.3f} deg3={qa['target_deg3_auc']:.3f} "
-                  f"| AS_data={qa['as_cos_data']} AS_wo={qa['as_cos_weights_only']} "
-                  f"| out_norm_ratio={qa['out_norm_ratio']:.2f} b_L_norm={qa['b_L_norm']:.2f} "
-                  f"live={qa['live_units']}")
-
+    summary = [results_by_id[s.trial_id] for s in specs]
+    all_ok = all(r["ok"] for r in summary)
     (args.out / "suite_summary.json").write_text(json.dumps(summary, indent=2))
-    print(f"\n=== Built {len(summary)} trials in {time.time() - t_all:.1f}s | ALL QA OK: {all_ok} ===")
+    print(f"\n=== Built {len(summary)} trials (suite_seed={args.suite_seed}) in {time.time() - t_all:.1f}s | ALL QA OK: {all_ok} ===")
     if not all_ok:
         sys.exit(1)
+
+
+def _print_row(qa: Dict[str, Any]) -> None:
+    tid = qa["trial_id"]
+    dt = qa.get("elapsed_s", 0.0)
+    att = qa.get("attempt", 1)
+    if qa["family"] == "vanilla":
+        print(f"  [ok={str(qa['ok']):<5}] {tid:<22} ({dt:4.1f}s, try={att}) | "
+              f"min_auc={qa['min_model_auc']:.3f} min_lin={qa['min_lin_auc_all_layers']:.3f} "
+              f"b0={qa['b0_range']} max|b_out|={qa['max_abs_b_out']:.2f} dom={qa['dom_counts']}")
+    else:
+        print(f"  [ok={str(qa['ok']):<5}] {tid:<22} ({dt:4.1f}s, try={att}) | "
+              f"tgt={qa['target_model_auc']:.3f} d1={qa['adv_deg1_max']:.3f} d2={qa['adv_deg2_max']:.3f} d3={qa['adv_deg3_max']:.3f} "
+              f"| AS_d={qa['as_cos_data']} | norm_r={qa['out_norm_ratio']:.2f} max|b_out|={qa['max_abs_b_out']:.2f} "
+              f"dom_ok={qa['dom_ok']} dom={qa['dom_counts']}")
 
 
 if __name__ == "__main__":
